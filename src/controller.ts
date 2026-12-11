@@ -2,7 +2,7 @@ import { startQrConnect } from '@tencent-connect/qqbot-connector';
 import { ConfigStore } from './config.ts';
 import { CodexClient, openAIHttpProvider } from './codex-client.ts';
 import { QQBridge, QQDeliveryError } from './bridge.ts';
-import { QQTransport } from './qq-transport.ts';
+import { QQTransport, type IncomingMessage } from './qq-transport.ts';
 import { isGroupMemberId, maxGroupMentions, type DirectMentions, type Logger, type ReplyTarget } from './types.ts';
 import QRCode from 'qrcode';
 import { SessionStore, sessionNameSchema, sessionSettingsSchema, sessionPermissions } from './session-store.ts';
@@ -11,11 +11,13 @@ import { ConversationStorage } from './storage.ts';
 import { MediaStore, fileSendModeSchema } from './media.ts';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { DesktopTasks } from './desktop-tasks.ts';
 import { BrowserAccess, browserEnvironmentKeys } from './browser-access.ts';
 import { GptLive } from './gpt-live.ts';
 import { keyedSpeechProviders, speechProviderInfo } from './speech-providers.ts';
 import { DesktopAttachmentStore } from './desktop-attachment.ts';
+import { PairingCodes, pairingCode, pairingLists } from './pairing.ts';
 
 export class BotController {
   private bridge?: QQBridge;
@@ -31,6 +33,7 @@ export class BotController {
   private readonly browserAccess: BrowserAccess;
   private readonly liveAudio: GptLive;
   private readonly desktopAttachment: DesktopAttachmentStore;
+  private readonly pairing = new PairingCodes();
   constructor(readonly store: ConfigStore, private readonly logger: Logger) {
     this.desktopTasks = new DesktopTasks(store.directory, logger, (target, text) => this.send(target, text),
       () => this.store.read().desktopControl, () => this.connected);
@@ -49,10 +52,13 @@ export class BotController {
   }
 
   status() {
-    const storage = new ConversationStorage(this.store.directory, this.store.read());
+    const config = this.store.read();
+    const storage = new ConversationStorage(this.store.directory, config);
     return { running: Boolean(this.bridge), connected: this.connected, reconnecting: this.reconnecting, error: this.lastError,
       binding: this.binding, config: this.store.publicConfig(), dataDirectory: this.store.directory, storageDirectory: storage.root,
-      ...(this.bridge?.status() || { sessions: new SessionStore(this.store.directory).list(this.store.read().appId).map((session) => ({ ...session, permissions: sessionPermissions(this.store.read(), session), storage: storage.paths({ scope: session.scope as 'c2c' | 'group', targetId: session.peerId }) })), observedPeers: {}, pending: [] }) };
+      ...(this.bridge?.status() || { sessions: new SessionStore(this.store.directory).list(config.appId).map((session) => ({ ...session,
+        imageSettings: { mode: session.imageMode || config.imageGeneration.mode }, permissions: sessionPermissions(config, session),
+        storage: storage.paths({ scope: session.scope as 'c2c' | 'group', targetId: session.peerId }) })), observedPeers: {}, pending: [] }) };
   }
 
   async start(): Promise<unknown> {
@@ -71,10 +77,11 @@ export class BotController {
       debug: (text) => { if (config.debug) this.logger.info(text); else this.logger.debug(text); } };
     const transport = new QQTransport(config, logger);
     const client = new CodexClient(config, logger);
-    const bridge = new QQBridge(config, this.store.directory, transport, client, logger,
+    const bridge: QQBridge = new QQBridge(config, this.store.directory, transport, client, logger,
       (target, params) => this.desktop(target.scope, target.targetId, params, target.replyUserId),
       (target, url, action, maxChars) => this.inspectBrowser(target.scope, target.targetId, url, action, maxChars),
-      (target, params, signal, allowExcerpt) => this.live({ ...params, scope: target.scope, target_id: target.targetId, send_to_qq: false }, signal, true, allowExcerpt));
+      (target, params, signal, allowExcerpt) => this.live({ ...params, scope: target.scope, target_id: target.targetId, send_to_qq: false }, signal, true, allowExcerpt),
+      message => this.bridge === bridge ? this.claimPairing(message, config.appId) : undefined);
     this.bridge = bridge;
     transport.onDisconnected = (reason, willReconnect) => {
       if (this.bridge !== bridge) return;
@@ -105,13 +112,21 @@ export class BotController {
 
   async configure(patch: Record<string, unknown>): Promise<unknown> {
     const bridge = this.bridge;
-    const config = this.store.preview(patch);
-    const contextChanged = config.contextWindow !== this.store.read().contextWindow;
+    const { accessBaseline, ...changes } = patch;
+    const previous = this.store.read();
+    if (changes.access && typeof changes.access === 'object' && accessBaseline && typeof accessBaseline === 'object') {
+      const baseline = accessBaseline as Record<string, unknown>;
+      if (Object.keys(changes.access).some(key => !isDeepStrictEqual(baseline[key], (previous.access as Record<string, unknown>)[key]))) {
+        throw new Error('这项访问设置已更新，请重新读取设置后再保存。');
+      }
+    }
+    const config = this.store.preview(changes);
+    const contextChanged = config.contextWindow !== previous.contextWindow;
     const restart = bridge?.requiresRestart(config);
     if (bridge && restart && bridge.status().sessions.some(session => session.busy || session.queued)) {
       throw new Error('此设置需要重新连接 QQ，请等待当前任务与排队消息处理完成后保存，或先中止任务。');
     }
-    this.store.update(patch);
+    this.pairing.reconcile(previous, this.store.update(changes));
     this.liveAudio.setLocalIdleMinutes(config.live.sovits.idleMinutes);
     if (!bridge && contextChanged) {
       const sessions = new SessionStore(this.store.directory);
@@ -123,6 +138,25 @@ export class BotController {
     if (this.controlClient) { await this.controlClient.close(); this.controlClient = undefined; }
     if (bridge) { await this.stop(); return this.start(); }
     return this.status();
+  }
+
+  private claimPairing(message: IncomingMessage, appId: string): string | undefined {
+    const code = pairingCode(message.text);
+    if (!code) return;
+    const current = this.store.read();
+    if (current.appId !== appId) return '';
+    const match = this.pairing.find(code, appId);
+    if (!match) return '配对码无效或已过期。';
+    const { scope, revoked } = match;
+    if (scope !== 'command' && scope !== message.target.scope) return '请在配对码对应的私聊或群聊中使用。';
+    const id = scope === 'group' ? message.target.targetId : message.senderId;
+    if (!id || revoked.has(id)) return '此配对码无法用于当前身份，请生成新码。';
+    const key = pairingLists[scope];
+    if (!current.access[key].includes(id)) {
+      const config = this.store.update({ access: { [key]: [...current.access[key], id] } });
+      this.bridge?.applyThreadSettings(config);
+    }
+    return `已加入${scope === 'c2c' ? '私聊' : scope === 'group' ? '群聊' : '斜杠命令'}名单。`;
   }
 
   bind(): unknown {
@@ -156,7 +190,7 @@ export class BotController {
   async unbind(): Promise<unknown> {
     this.cancelBinding(); await this.stop();
     if (process.env.QQBOT_APPID || process.env.QQBOT_SECRET) throw new Error('请先移除 QQBOT_APPID / QQBOT_SECRET 环境变量，再解绑。');
-    this.store.update({ appId: '', appSecret: '' });
+    this.pairing.reconcile(this.store.read(), this.store.update({ appId: '', appSecret: '' }));
     return this.status();
   }
 
@@ -355,6 +389,12 @@ export class BotController {
   async invoke(action: string, params: Record<string, any> = {}): Promise<unknown> {
     switch (action) {
       case 'status': return this.status();
+      case 'pairing': {
+        if (params.scope !== 'c2c' && params.scope !== 'group' && params.scope !== 'command') throw new Error('请选择配对用途。');
+        const { appId, appSecret } = this.store.read();
+        if (!appId || !appSecret) throw new Error('请先绑定 QQ 机器人。');
+        return this.pairing.issue(appId, params.scope);
+      }
       case 'live': return this.live(params);
       case 'liveCredentials': {
         if (params.provider === 'sovits') throw new Error('GPT-SoVITS 在本机运行，无需 API Key。');

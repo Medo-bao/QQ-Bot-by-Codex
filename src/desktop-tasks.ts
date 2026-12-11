@@ -1,11 +1,12 @@
-import { createReadStream, existsSync, readFileSync } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { extname, isAbsolute, join, relative } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { writeJson } from './config.ts';
 import { DesktopAppClient } from './desktop-app-client.ts';
+import { openRolloutStream, resolveRollout } from './rollout.ts';
 import type { Logger, ReplyTarget } from './types.ts';
 
 interface DesktopJob {
@@ -124,21 +125,16 @@ export class DesktopTasks {
       const home = await realpath(process.env.CODEX_HOME || join(homedir(), '.codex'));
       const { DatabaseSync } = await import('node:sqlite');
       const db = new DatabaseSync(join(home, 'state_5.sqlite'), { readOnly: true });
-      let rollout: unknown;
-      try { rollout = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(job.threadId)?.rollout_path; }
+      let rolloutPath: unknown;
+      try { rolloutPath = db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(job.threadId)?.rollout_path; }
       finally { db.close(); }
-      if (typeof rollout !== 'string' || !isAbsolute(rollout)) return false;
-      const path = await realpath(rollout);
-      const roots = await Promise.all(['sessions', 'archived_sessions'].map(folder => realpath(join(home, folder)).catch(() => '')));
-      if (extname(path) !== '.jsonl' || !roots.some(root => {
-        const child = root && relative(root, path);
-        return child && !isAbsolute(child) && !child.startsWith('..');
-      })) return false;
-      const info = await stat(path);
-      if (!info.isFile()) return false;
+      if (typeof rolloutPath !== 'string') return false;
+      const rollout = await resolveRollout(rolloutPath, [join(home, 'sessions'), join(home, 'archived_sessions')]);
+      if (!rollout) return false;
+      const { path, info } = rollout;
       const revision = `${path}\0${info.size}\0${info.mtimeMs}`;
       if (this.checkedRollouts.get(job.id) === revision) return false;
-      const input = createReadStream(path, { encoding: 'utf8' });
+      const input = openRolloutStream(rollout);
       const lines = createInterface({ input, crlfDelay: Infinity });
       try {
         for await (const line of lines) {

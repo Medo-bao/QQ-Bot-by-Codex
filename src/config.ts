@@ -7,7 +7,7 @@ import { normalizePermissions } from './permissions.ts';
 import { liveConfigSchema } from './gpt-live.ts';
 import { speechProviderInfo, ttsProviders, type KeyedSpeechProvider, type TtsProvider } from './speech-providers.ts';
 import { localSpeechStatus } from './sovits.ts';
-import { imageApiCredential, imageGenerationConfigSchema, imageGenerationModels } from './image-generation.ts';
+import { autoSendGeneratedImages, imageApiCredential, imageGenerationConfigSchema, imageGenerationModels } from './image-generation.ts';
 
 const accessMode = z.enum(['open', 'allowlist', 'disabled']);
 const presetSchema = z.object({
@@ -42,8 +42,9 @@ export const configSchema = z.object({
   requireMention: z.boolean().default(true),
   replyToEveryone: z.boolean().default(false),
   streaming: z.boolean().default(true),
+  messageHandling: z.enum(['queue', 'steer']).default('queue'),
   textChunkLimit: z.number().int().min(100).max(4500).default(4500),
-  sessionIdleTimeout: z.number().int().min(1000).default(1800000),
+  sessionIdleTimeout: z.union([z.literal(0), z.number().int().min(1000)]).default(1800000),
   processingTimeoutMs: z.number().int().min(1000).default(1800000),
   askTimeoutMs: z.number().int().min(1000).default(300000),
   maxQueue: z.number().int().min(1).max(100).default(20),
@@ -60,6 +61,8 @@ export const configSchema = z.object({
     c2cAllow: z.array(z.string()).default([]),
     groupMode: accessMode.default('disabled'),
     groupAllow: z.array(z.string()).default([]),
+    commandMode: accessMode.default('open'),
+    commandAllow: z.array(z.string()).default([]),
   }).prefault({}),
   media: z.object({
     enabled: z.boolean().default(true),
@@ -87,7 +90,7 @@ export type BotConfig = z.infer<typeof configSchema>;
 type LiveConfig = BotConfig['live'];
 type KeyStatus = { keyConfigured: boolean; keyFromEnvironment: boolean };
 export type PublicBotConfig = Omit<BotConfig, 'appSecret' | 'live'> & { credentialsConfigured: boolean;
-  imageGeneration: BotConfig['imageGeneration'] & { keySource: ReturnType<typeof imageApiCredential>['source']; models: typeof imageGenerationModels };
+  imageGeneration: BotConfig['imageGeneration'] & { autoSend: boolean; keySource: ReturnType<typeof imageApiCredential>['source']; models: typeof imageGenerationModels };
   live: Omit<LiveConfig, 'apiKey' | 'sovits' | TtsProvider> & KeyStatus & {
     [Provider in TtsProvider]: Omit<LiveConfig[Provider], 'apiKey'> & KeyStatus;
   } & { sovits: LiveConfig['sovits'] & ReturnType<typeof localSpeechStatus> } };
@@ -176,7 +179,9 @@ export class ConfigStore {
     const { appSecret, live, ...config } = this.read();
     const { dashscope, minimax, mimo, sovits, ...openai } = live;
     return { ...config, credentialsConfigured: Boolean(config.appId && appSecret),
-      imageGeneration: { ...config.imageGeneration, models: imageGenerationModels, keySource: imageApiCredential(config.imageGeneration.keyFile).source },
+      imageGeneration: { ...config.imageGeneration, models: imageGenerationModels,
+        autoSend: autoSendGeneratedImages(config.imageGeneration, config.sendFile.sendPresentedFiles),
+        keySource: imageApiCredential(config.imageGeneration.keyFile).source },
       live: { ...publicSpeechProfile(openai, 'openai'), dashscope: publicSpeechProfile(dashscope, 'dashscope'),
         minimax: publicSpeechProfile(minimax, 'minimax'), mimo: publicSpeechProfile(mimo, 'mimo'),
         sovits: { ...sovits, ...localSpeechStatus() } } };

@@ -1,14 +1,14 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { pluginVersion } from './version.ts';
 import { existsSync } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { delimiter, extname, isAbsolute, join, relative, toNamespacedPath } from 'node:path';
+import { delimiter, extname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { BotConfig } from './config.ts';
 import type { Logger } from './types.ts';
 import { isolateThreadInstructions } from './prompt-policy.ts';
 import { botCodexHome } from './codex-home.ts';
 import { contextUsage, type ContextUsage } from './context-usage.ts';
+import { openRolloutStream, resolveRollout } from './rollout.ts';
 import { refreshThreadTools, type ThreadToolSpec } from './thread-tool-cache.ts';
 
 export interface RpcMessage {
@@ -17,6 +17,12 @@ export interface RpcMessage {
   params?: Record<string, any>;
   result?: any;
   error?: { code: number; message: string };
+}
+
+export class CodexRpcError extends Error {
+  constructor(readonly response: NonNullable<RpcMessage['error']>) {
+    super(`${response.message} (${response.code})`);
+  }
 }
 
 export const openAIHttpProvider = 'qqbot-openai-http';
@@ -71,14 +77,14 @@ export class CodexClient {
     const result = await this.call('thread/read', { threadId, includeTurns: false });
     const path = result.thread?.path;
     if (!this.runtimeHome || typeof path !== 'string') return;
-    const rel = relative(toNamespacedPath(join(this.runtimeHome, 'sessions')), toNamespacedPath(path));
-    if (rel.startsWith('..') || isAbsolute(rel)) return;
+    const rollout = await resolveRollout(path, [join(this.runtimeHome, 'sessions')]);
+    if (!rollout) return;
     let latest: ContextUsage | undefined;
-    const handle = await open(path, 'r');
-    const stream = handle.createReadStream({ encoding: 'utf8' });
+    const stream = openRolloutStream(rollout);
     const lines = createInterface({ input: stream, crlfDelay: Infinity });
     try {
       for await (const line of lines) {
+        if (!line.includes('"token_count"') && !line.includes('"compacted"')) continue;
         let item: any; try { item = JSON.parse(line); } catch { continue; }
         if (item.type === 'event_msg' && item.payload?.type === 'token_count' && item.payload.info) {
           const info = item.payload.info;
@@ -221,7 +227,7 @@ export class CodexClient {
       if (!pending) return;
       clearTimeout(pending.timer);
       this.pending.delete(message.id);
-      if (message.error) pending.reject(new Error(`${message.error.message} (${message.error.code})`));
+      if (message.error) pending.reject(new CodexRpcError(message.error));
       else pending.resolve(message.result);
     } else if (message.method) this.emitNotification(message);
   }

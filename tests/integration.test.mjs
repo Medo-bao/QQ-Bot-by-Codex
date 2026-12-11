@@ -426,6 +426,28 @@ test('Persisted QQ tools refresh complete indexes without replacing history or u
     assert.equal(await client.refreshThreadTools(threadId, dynamicTools), false, 'current schemas do not reload an active cache');
     await assert.rejects(client.refreshThreadTools(threadId, [{ ...dynamicTools[0], description: 'A later revision' }, ...dynamicTools.slice(1)]), /重启/);
     assert.ok((await readFile(path)).equals(updated), 'loaded threads are never rewritten');
+    const { zstdCompressSync, zstdDecompressSync } = await import('node:zlib');
+    if (zstdCompressSync) {
+      const timestamp = '2026-10-31T06:29:46.000Z';
+      const tokenCount = JSON.stringify({ ordinal: 3, timestamp, type: 'event_msg', payload: { type: 'token_count',
+        info: { last_token_usage: { total_tokens: 120 }, model_context_window: 16000 } } });
+      const archivedHistory = Buffer.concat([original, Buffer.from(tokenCount)]);
+      const compressedPath = path + '.zst', archive = zstdCompressSync(archivedHistory);
+      await writeFile(compressedPath, archive);
+      await rm(path);
+      loaded = false;
+      assert.equal(await client.refreshThreadTools(threadId, dynamicTools), true, 'the logical JSONL path also works for a compressed session with a stale checkpoint');
+      const compressed = await readFile(compressedPath);
+      const decoded = zstdDecompressSync(compressed);
+      assert.deepEqual(decoded.subarray(0, archivedHistory.length), archivedHistory);
+      const archivedUpdate = JSON.parse(decoded.subarray(archivedHistory.length).toString());
+      assert.equal(archivedUpdate.ordinal, 4);
+      assert.deepEqual(archivedUpdate.payload, event.payload);
+      assert.deepEqual(await client.readContextUsage(threadId), { threadId, usedTokens: 120, windowTokens: 16000, updatedAt: Date.parse(timestamp) });
+      assert.equal(await client.refreshThreadTools(threadId, dynamicTools), false, 'a second scan reads the updated catalog');
+      assert.deepEqual(await readFile(compressedPath), compressed, 'a current archive remains untouched');
+      await assert.rejects(readFile(path), { code: 'ENOENT' }, 'QQ Bot leaves materialization to Codex');
+    }
     const pendingId = '11111111-2222-4333-8444-666666666666', pendingPath = join(sessions, 'pending-rollout.jsonl');
     client.call = async method => method === 'thread/read' ? { thread: { id: pendingId, path: pendingPath } } : { data: [pendingId] };
     assert.equal(await client.refreshThreadTools(pendingId, dynamicTools, { created: true }), false, 'new-thread creation proceeds before the native parent row is persisted');
@@ -619,7 +641,7 @@ test('QQ replies render native file citations across streaming and static delive
 
 test('Completed generated images reach QQ before the final answer, deduplicate explicit sends and retain opt-out and failure feedback', { timeout: 10000 }, async () => {
   const directory = await temp(), config = configSchema.parse({ appId: 'fixture-app', appSecret: 'fixture-secret', cwd: directory,
-    codexCommand: fixture, codexArgs: [directory], access: { c2cMode: 'open', groupMode: 'open' } });
+    codexCommand: fixture, codexArgs: [directory], access: { c2cMode: 'open', groupMode: 'open' }, showToolResults: true });
   const qq = new FakeQQ(), client = new CodexClient(config, quiet), bridge = new QQBridge(config, directory, qq, client, quiet);
   await bridge.start();
   try {
@@ -642,6 +664,52 @@ test('Completed generated images reach QQ before the final answer, deduplicate e
     await bridge.handleMessage(message('auto-image-probe'));
     assert.equal(qq.files.length, 3);
     assert.equal(qq.messages.filter(item => item.text.includes('图片已生成，但发送到 QQ 失败')).length, 1, 'failed delivery reports once, keeps the image, and does not claim it was sent');
+
+    assert.equal(config.imageGeneration.imageOnly, false);
+    const imageOnly = configSchema.parse({ ...config, imageGeneration: { ...config.imageGeneration, imageOnly: true } });
+    assert.equal(bridge.requiresRestart(imageOnly), false);
+    bridge.applyThreadSettings(imageOnly);
+    const textCount = qq.messages.length, streamCount = qq.streams.length;
+    const muted = bridge.handleMessage(message('auto-image-probe with-reply hold-image'));
+    await waitFor(() => qq.files.length === 4 && bridge.broker.list().length === 1);
+    assert.equal(qq.messages.length, textCount, 'a pending question stays in the plugin conversation');
+    assert.equal(bridge.broker.text(message('1')), false, 'a QQ message cannot answer a question only shown locally');
+    bridge.submitLocal('c2c', 'alice', '1');
+    await muted;
+    assert.equal(qq.files.length, 4);
+    assert.equal(qq.messages.length, textCount, 'no progress or terminal text accompanies the image');
+    assert.equal(qq.streams.length, streamCount, 'text emitted before the image tool never opens a QQ stream');
+    config.sendFile.sendPresentedFiles = false;
+    await bridge.handleMessage(message('auto-image-probe with-reply terminal-only explicit-send', 'group', 'team'));
+    assert.equal(qq.files.length, 5);
+    assert.equal(qq.messages.length, textCount, 'an explicit send of the generated file triggers the same behavior');
+    await bridge.handleMessage(message('auto-image-probe with-reply'));
+    assert.equal(qq.files.length, 5);
+    assert.equal(qq.messages.length, textCount, 'an unsent image does not cause a text fallback');
+    config.sendFile.sendPresentedFiles = true;
+    await bridge.handleMessage(message('auto-image-probe failed-generation with-reply'));
+    assert.equal(qq.messages.length, textCount, 'generation failure does not send QQ text');
+    qq.failNextFile = true;
+    await bridge.handleMessage(message('auto-image-probe with-reply'));
+    assert.equal(qq.files.length, 5);
+    assert.equal(qq.messages.length, textCount, 'an upload failure does not send QQ text');
+    await bridge.handleMessage(message('ordinary text while image-only is enabled'));
+    assert.equal(qq.messages.length, textCount, 'a wholly textual turn stays muted after completing');
+    assert.equal(qq.streams.length, streamCount);
+    const privateThread = bridge.status().sessions.find(session => session.scope === 'c2c').threadId;
+    const history = JSON.parse(await readFile(bridge.storage.historyFile(message('').target, privateThread), 'utf8'));
+    assert.ok(history.messages.some(item => item.role === 'assistant' && item.text.includes('ordinary text')), 'muted replies remain in the local conversation');
+
+    bridge.applyThreadSettings(configSchema.parse({ ...config, imageGeneration: { ...config.imageGeneration, imageOnly: false } }));
+    await bridge.handleMessage(message('auto-image-probe with-reply'));
+    assert.equal(qq.files.length, 6);
+    assert.ok(qq.streams.length > streamCount, 'switching the setting off restores normal streaming');
+    config.sendFile.sendPresentedFiles = false;
+    const nativeImages = configSchema.parse({ ...config, imageGeneration: { ...config.imageGeneration, delivery: 'automatic' } });
+    assert.equal(bridge.requiresRestart(nativeImages), false);
+    bridge.applyThreadSettings(nativeImages);
+    await bridge.handleMessage(message('auto-image-probe terminal-only'));
+    assert.equal(qq.files.length, 7, 'native image delivery can be enabled independently of automatic files');
     assert.ok(bridge.status().sessions.every(session => !session.busy && session.queued === 0));
   } finally { await bridge.close(); }
 });
@@ -652,7 +720,7 @@ test('OpenAI image mode reuses the QQ thread, archives PNGs and preserves result
   const keyFile = join(directory, '.env.local');
   await writeFile(keyFile, 'OPENAI_API_KEY="fixture-image-key"\n');
   const config = store.update({ appId: 'fixture-app', appSecret: 'fixture-secret', cwd: directory, codexCommand: fixture,
-    codexArgs: [directory], access: { c2cMode: 'open' }, imageGeneration: { keyFile } });
+    codexArgs: [directory], access: { c2cMode: 'open' }, imageGeneration: { keyFile }, showToolResults: true });
   const warnings = [];
   const qq = new FakeQQ(), client = new CodexClient(config, quiet);
   const bridge = new QQBridge(config, directory, qq, client, { ...quiet, warn: text => warnings.push(text) });
@@ -670,10 +738,13 @@ test('OpenAI image mode reuses the QQ thread, archives PNGs and preserves result
     assert.equal(request.mock.callCount(), 0);
     const threadId = bridge.status().sessions[0].threadId;
 
-    const api = store.update({ imageGeneration: { mode: 'api' } });
+    const api = store.update({ imageGeneration: { mode: 'api', imageOnly: true } });
     assert.equal(bridge.requiresRestart(api), false);
     bridge.applyThreadSettings(api);
+    const beforeText = qq.messages.length, beforeStreams = qq.streams.length;
     await bridge.handleMessage(message('openai-image-probe'));
+    assert.equal(qq.messages.length, beforeText, 'API image delivery suppresses tool output and final text');
+    assert.equal(qq.streams.length, beforeStreams);
     assert.equal(bridge.status().sessions[0].threadId, threadId);
     assert.equal(requireTrace(directory).filter(item => item.method === 'thread/resume').at(-1).params.config['features.image_generation'], false);
     const [url, options] = request.mock.calls[0].arguments;
@@ -697,6 +768,7 @@ test('OpenAI image mode reuses the QQ thread, archives PNGs and preserves result
     const second = generated();
     assert.equal(second.sent, false);
     assert.match(second.deliveryError, /fixture file delivery unavailable/);
+    assert.equal(qq.messages.length, beforeText, 'API delivery failure stays in the local tool result');
     const archived = JSON.parse(await readFile(bridge.storage.historyFile(message('').target, threadId), 'utf8'));
     assert.ok(archived.messages.some(item => item.files?.some(file => file.path === second.path && file.image)));
 
@@ -706,13 +778,32 @@ test('OpenAI image mode reuses the QQ thread, archives PNGs and preserves result
     assert.match(response().contentItems[0].text, /UND_ERR_SOCKET.*无法确认请求是否已受理/);
     assert.doesNotMatch(response().contentItems[0].text, /private proxy details/);
     assert.equal(request.mock.callCount(), 4, 'a possibly submitted generation is not replayed');
+    assert.equal(qq.messages.length, beforeText, 'a failed API generation cannot trigger a fallback text reply');
 
-    bridge.applyThreadSettings(store.update({ imageGeneration: { mode: 'codex' } }));
+    await bridge.manageSession('c2c', 'alice', 'configure', { imageMode: 'codex' });
+    assert.equal(store.read().imageGeneration.mode, 'api');
+    assert.equal(new SessionStore(directory).get('fixture-app:c2c:alice').imageMode, 'codex');
     await bridge.handleMessage(message('auto-image-probe terminal-only'));
     assert.equal(bridge.status().sessions[0].threadId, threadId);
-    assert.equal(requireTrace(directory).filter(item => item.method === 'thread/resume').at(-1).params.config['features.image_generation'], undefined);
+    assert.equal(bridge.status().sessions[0].imageSettings.mode, 'codex');
+    assert.equal(requireTrace(directory).filter(item => item.method === 'thread/resume').at(-1).params.config['features.image_generation'], true);
     assert.equal(request.mock.callCount(), 4);
     assert.equal(qq.files.length, 2);
+
+    await bridge.manageSession('c2c', 'alice', 'configure', { imageMode: '' });
+    assert.equal(bridge.status().sessions[0].imageSettings.mode, 'api');
+    bridge.applyThreadSettings(store.update({ imageGeneration: { delivery: 'manual' } }));
+    await bridge.handleMessage(message('openai-image-probe link-result'));
+    assert.equal(generated().sent, false);
+    assert.deepEqual(await readFile(generated().path), Buffer.from(png, 'base64'));
+    assert.equal(qq.files.length, 2, 'an image output link does not bypass on-demand delivery when automatic files are enabled');
+    const beforeExplicit = qq.messages.length;
+    await bridge.handleMessage(message('openai-image-probe explicit-send'));
+    assert.equal(generated().sent, false, 'the image generation tool respects the automatic delivery setting');
+    assert.equal(requireTrace(directory).findLast(item => item.openaiImageExplicit).openaiImageExplicit.success, true);
+    assert.equal(qq.files.length, 3);
+    assert.equal(qq.messages.length, beforeExplicit, 'sending the API result explicitly still suppresses text');
+    assert.equal(bridge.status().sessions[0].threadId, threadId);
   } finally { await bridge.close(); }
 });
 
@@ -1305,6 +1396,101 @@ test('QQ → real JSONL child process: isolation, streaming, approvals, question
   cancel.abort(); await rejected;
 });
 
+test('Steering stays on the active turn and sender, with a single queue fallback for explicit rejection', { timeout: 10000 }, async () => {
+  const directory = await temp();
+  const config = configSchema.parse({ appId: 'steer-fixture', cwd: directory, streaming: false, messageHandling: 'steer',
+    sessionIdleTimeout: 0, codexCommand: fixture, codexArgs: [directory], access: { c2cMode: 'open', groupMode: 'open' } });
+  const qq = new FakeQQ(), client = new CodexClient(config, quiet);
+  const bridge = new QQBridge(config, directory, qq, client, quiet);
+  const calls = method => requireTrace(directory).filter(item => item.method === method);
+  await bridge.start();
+  try {
+    const initial = bridge.handleMessage(message('hang', 'group', 'team'));
+    const active = () => [...bridge.peers.values()][0]?.active;
+    await waitFor(() => active()?.id);
+    const expectedTurnId = active().id;
+    const other = bridge.handleMessage(message('separate member task', 'group', 'team', 'bob'));
+    const rejected = bridge.handleMessage(message('fixture-unsupported-steer', 'group', 'team'));
+    await waitFor(() => calls('turn/steer').length === 1 && bridge.status().sessions[0].queued === 3);
+    await bridge.handleMessage(message('fixture-unconfirmed-steer', 'group', 'team'));
+    assert.match(bridge.status().sessions[0].lastError, /fixture acknowledgement failed/);
+    await bridge.handleMessage(message('additional instructions', 'group', 'team'));
+    await Promise.all([initial, other, rejected]);
+
+    const starts = calls('turn/start');
+    const groupText = item => currentText(item).split('\n').at(-1);
+    assert.deepEqual(starts.map(groupText), ['hang', 'separate member task', 'fixture-unsupported-steer']);
+    const steers = calls('turn/steer');
+    assert.deepEqual(steers.map(groupText), ['fixture-unsupported-steer', 'fixture-unconfirmed-steer', 'additional instructions']);
+    assert.ok(steers.every(item => item.params.expectedTurnId === expectedTurnId && item.params.threadId === starts[0].params.threadId));
+    assert.ok(qq.messages.some(item => item.text.includes('additional instructions') && item.target.replyUserId === 'alice'));
+    assert.ok(qq.messages.some(item => item.text.includes('separate member task') && item.target.replyUserId === 'bob'));
+    const peer = [...bridge.peers.values()][0];
+    assert.equal(peer.loaded, true);
+    peer.lastActive = 0;
+    const unsubscribes = calls('thread/unsubscribe').length;
+    await bridge.evictIdle();
+    assert.equal(calls('thread/unsubscribe').length, unsubscribes);
+    assert.equal(peer.loaded, true, 'a zero timeout retains the idle subscription');
+  } finally { await bridge.close(); }
+});
+
+test('QQ pairing updates the selected allowlist and keeps slash commands independent of conversation access', { timeout: 10000 }, async () => {
+  const directory = await temp();
+  const store = new ConfigStore(directory);
+  const config = store.update({ appId: 'pairing-fixture', appSecret: 'fixture-secret', cwd: directory, streaming: false,
+    codexCommand: fixture, codexArgs: [directory], access: { c2cMode: 'allowlist', groupMode: 'allowlist', commandMode: 'allowlist' } });
+  const qq = new FakeQQ(), controller = new BotController(store, quiet), client = new CodexClient(config, quiet);
+  const bridge = new QQBridge(config, directory, qq, client, quiet, undefined, undefined, undefined,
+    incoming => controller.claimPairing(incoming, config.appId));
+  controller.bridge = bridge;
+  await bridge.start();
+  try {
+    const now = Date.now();
+    const c2c = await controller.invoke('pairing', { scope: 'c2c' });
+    assert.match(c2c.code, /^QQ-[A-F0-9]{16}$/);
+    assert.ok(c2c.expiresAt >= now + 600000 && c2c.expiresAt <= Date.now() + 600000);
+    await bridge.handleMessage(message(c2c.code, 'group', 'team'));
+    assert.match(qq.messages.at(-1).text, /对应的私聊或群聊/);
+    const baseline = store.publicConfig().access;
+    await bridge.handleMessage(message(c2c.code));
+    assert.deepEqual(store.read().access.c2cAllow, ['alice']);
+    assert.deepEqual(store.read().access.commandAllow, []);
+    await assert.rejects(controller.configure({ access: { c2cAllow: ['old-edit'] }, accessBaseline: baseline }), /重新读取/);
+    await bridge.handleMessage(message('/bot-version'));
+    assert.match(qq.messages.at(-1).text, /没有 QQ 命令权限/);
+    await bridge.handleMessage(message('ordinary task with commands restricted'));
+    assert.match(qq.messages.at(-1).text, /Codex fixture reply: ordinary task/);
+
+    const command = await controller.invoke('pairing', { scope: 'command' });
+    await bridge.handleMessage(message(command.code));
+    await bridge.handleMessage(message('/bot-version'));
+    assert.match(qq.messages.at(-1).text, /^QQ Bot [\d.]+$/);
+    await bridge.handleMessage(message(command.code, 'c2c', 'bob', 'bob'));
+    const before = qq.messages.length;
+    await bridge.handleMessage(message('/bot-version', 'c2c', 'bob', 'bob'));
+    assert.equal(qq.messages.length, before, 'pairing for commands grants no chat admission');
+
+    const group = await controller.invoke('pairing', { scope: 'group' });
+    await bridge.handleMessage(message(`<@fixture-bot> ${group.code}`, 'group', 'team'));
+    const secondGroup = message(group.code, 'group', 'second-team');
+    secondGroup.shouldAnswer = false;
+    await bridge.handleMessage(secondGroup);
+    assert.deepEqual(store.read().access.groupAllow, ['team', 'second-team']);
+    await controller.configure({ access: { c2cAllow: [] } });
+    await bridge.handleMessage(message(c2c.code));
+    assert.match(qq.messages.at(-1).text, /生成新码/);
+    assert.deepEqual(store.read().access.c2cAllow, []);
+    const clock = Date.now;
+    Date.now = () => group.expiresAt;
+    try { await bridge.handleMessage(message(group.code, 'group', 'expired-team')); }
+    finally { Date.now = clock; }
+    assert.match(qq.messages.at(-1).text, /已过期/);
+    assert.deepEqual(store.read().access.groupAllow, ['team', 'second-team']);
+    assert.deepEqual(requireTrace(directory).filter(item => item.method === 'turn/start').map(currentText), ['ordinary task with commands restricted']);
+  } finally { await bridge.close(); }
+});
+
 test('Active QQ tasks survive global settings saves, preserve queued messages and archive before shutdown', { timeout: 10000 }, async () => {
   const directory = await temp();
   const store = new ConfigStore(directory);
@@ -1715,7 +1901,7 @@ test('Downloads retry one transient connection failure within one deadline, reta
   } finally { globalThis.fetch = originalFetch; server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 });
 
-test('Tencent SDK uses actual HTTP/WebSocket QQ frames; media inputs and outgoing files obey size/path limits', { timeout: 15000 }, async () => {
+test('Tencent SDK uses actual HTTP/WebSocket QQ frames; media inputs and outgoing files obey size/path limits', { timeout: 15000 }, async t => {
   const directory = await temp(); const outside = await temp();
   await writeFile(join(directory, 'output.txt'), 'allowed');
   await writeFile(join(outside, 'outside.txt'), 'denied');
@@ -1763,11 +1949,13 @@ test('Tencent SDK uses actual HTTP/WebSocket QQ frames; media inputs and outgoin
     else response.end(JSON.stringify({ id: 'response-' + requests.length, timestamp: new Date().toISOString() }));
   });
   const sockets = new WebSocketServer({ server: http });
+  // Leave time for the first ACK before the SDK sends its first periodic heartbeat.
+  t.mock.method(Math, 'random', () => 0.25);
   let gateway;
   let sequence = 0;
   sockets.on('connection', (socket) => {
     gateway = socket;
-    socket.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 60000 } }));
+    socket.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 1000 } }));
     socket.on('message', (raw) => {
       const frame = JSON.parse(raw);
       if (frame.op === 2) socket.send(JSON.stringify({ op: 0, s: ++sequence, t: 'READY', d: { session_id: 'qq-fixture-session', user: { id: 'bot' } } }));
@@ -1802,6 +1990,8 @@ test('Tencent SDK uses actual HTTP/WebSocket QQ frames; media inputs and outgoin
   try {
     const messages = [];
     await qq.connect(async (message) => { messages.push(message); }, () => false);
+    assert.equal(qq.connectionStatus().state, 'connected');
+    await waitFor(() => Number.isFinite(qq.connectionStatus().heartbeatMs));
     const event = (type, data) => gateway.send(JSON.stringify({ op: 0, s: ++sequence, t: type, d: { id: 'msg-' + sequence, timestamp: new Date().toISOString(), ...data } }));
     event('C2C_MESSAGE_CREATE', { author: { user_openid: 'alice' }, content: 'hi from QQ', attachments: [] });
     event('GROUP_MESSAGE_CREATE', { author: { member_openid: 'alice' }, group_openid: 'team', content: 'not mentioned', attachments: [] });
@@ -1908,7 +2098,13 @@ test('Tencent SDK uses actual HTTP/WebSocket QQ frames; media inputs and outgoin
     assert.equal(online, true);
     gateway.close(1001, 'fixture reconnect');
     await waitFor(() => !online);
+    assert.equal(qq.connectionStatus().reason, 'fixture reconnect');
+    assert.equal(qq.connectionStatus().reconnectAttempts, 1);
+    assert.equal(qq.connectionStatus().heartbeatMs, undefined);
     await waitFor(() => online && reconnects === 2);
+    await waitFor(() => Number.isFinite(qq.connectionStatus().heartbeatMs));
+    assert.equal(qq.connectionStatus().reconnectAttempts, 0);
+    assert.equal(qq.connectionStatus().reason, undefined);
     event('C2C_MESSAGE_CREATE', { author: { user_openid: 'alice' }, content: 'message after reconnect', attachments: [] });
     await waitFor(() => messages.length === 7);
     assert.equal(messages.at(-1).text, 'message after reconnect');
@@ -2049,6 +2245,8 @@ test('Actual MCP stdio discovery and shared service setup page preserve credenti
     assert.match(resource.contents[0].text, /模型与预设/);
     assert.match(resource.contents[0].text, /id="tab-live"/);
     assert.match(resource.contents[0].text, /id="liveKeyInput" type="password"/);
+    assert.ok(resource.contents[0].text.includes('imageGeneration.imageOnly'), 'the bundled settings form exposes the image-only switch');
+    assert.ok(resource.contents[0].text.includes('imageGeneration.delivery'), 'the settings form exposes generated image delivery');
     const rejectedKey = await client.callTool({ name: 'qqbot_configure', arguments: { changes: { live: { apiKey: 'must-not-save' } } } });
     assert.equal(rejectedKey.isError, true);
     const liveSaved = await client.callTool({ name: 'qqbot_ui', arguments: { action: 'liveCredentials', payload: { apiKey: 'fixture-api-secret' } } });
@@ -2081,10 +2279,12 @@ test('Actual MCP stdio discovery and shared service setup page preserve credenti
     assert.equal(authenticated.status, 200);
     assert.ok(!(await authenticated.text()).includes('super-secret-fixture'));
     const sessionSaved = await client.callTool({ name: 'qqbot_ui', arguments: { action: 'session', payload: {
-      scope: 'c2c', target_id: 'alice', action: 'configure', settings: { prompt: 'new-private-role', model: 'fixture-model' },
+      scope: 'c2c', target_id: 'alice', action: 'configure', settings: { prompt: 'new-private-role', model: 'fixture-model', imageMode: 'api' },
     } } });
     assert.ok(!sessionSaved.isError, JSON.stringify(sessionSaved));
     assert.equal(sessionSaved.structuredContent.sessions.find((item) => item.peerId === 'alice').prompt, 'new-private-role');
+    assert.equal(sessionSaved.structuredContent.sessions.find((item) => item.peerId === 'alice').imageSettings.mode, 'api');
+    assert.equal(sessionSaved.structuredContent.sessions.find((item) => item.peerId === 'team').imageSettings.mode, 'codex');
     assert.equal(sessionSaved.structuredContent.sessions.find((item) => item.peerId === 'team').prompt, 'group-role');
     const renamed = await client.callTool({ name: 'qqbot_ui', arguments: { action: 'session', payload: { scope: 'c2c', target_id: 'alice', action: 'rename', name: '  工作助手  ' } } });
     assert.ok(!renamed.isError, JSON.stringify(renamed));
@@ -2105,8 +2305,10 @@ test('Actual MCP stdio discovery and shared service setup page preserve credenti
     assert.deepEqual(otherHistory.structuredContent.messages, []);
     const rejected = await fetch(base + '/api/configure', { method: 'POST', headers: { cookie, origin: 'https://unrelated.example' }, body: '{}' });
     assert.equal(rejected.status, 403);
-    const saved = await client.callTool({ name: 'qqbot_configure', arguments: { changes: { directPrompt: 'x'.repeat(6000), access: { c2cAllow: ['alice'] } } } });
+    const saved = await client.callTool({ name: 'qqbot_configure', arguments: { changes: { directPrompt: 'x'.repeat(6000), access: { c2cAllow: ['alice'] },
+      imageGeneration: { imageOnly: true } } } });
     assert.ok(!saved.isError, JSON.stringify(saved));
+    assert.equal(store.read().imageGeneration.imageOnly, true);
     assert.equal(store.read().appSecret, 'super-secret-fixture');
     assert.equal(store.read().directPrompt.length, 6000);
     assert.equal((await callService('status', {}, directory)).config.access.c2cAllow[0], 'alice');

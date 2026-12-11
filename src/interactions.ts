@@ -15,6 +15,7 @@ interface Pending {
   options: string[];
   freeText: boolean;
   multiple?: boolean;
+  localOnly?: boolean;
   text: string;
   kind?: 'question' | 'approval';
   resolve: (answer: Answer | null) => void;
@@ -36,12 +37,12 @@ export class InteractionBroker {
     const explicit = answerCommand.exec(text.trim());
     const entries = [...this.pending.values()].filter((entry) => entry.target.scope === target.scope && entry.target.targetId === target.targetId);
     const entry = explicit ? entries.find((item) => item.token === explicit[1]) : entries.length === 1 ? entries[0] : undefined;
-    return Boolean(entry && this.text({ target, senderId: entry.senderId, text, attachments: [], shouldAnswer: true }));
+    return Boolean(entry && this.text({ target, senderId: entry.senderId, text, attachments: [], shouldAnswer: true }, true));
   }
 
   async ask(input: {
     requestId: number | string; threadId: string; target: ReplyTarget; senderId: string;
-    text: string; options: string[]; freeText?: boolean; multiple?: boolean; kind?: 'question' | 'approval';
+    text: string; options: string[]; freeText?: boolean; multiple?: boolean; kind?: 'question' | 'approval'; localOnly?: boolean;
   }): Promise<string | null> {
     const token = randomUUID().slice(0, 8);
     let resolveAnswer!: Pending['resolve'];
@@ -49,23 +50,25 @@ export class InteractionBroker {
     const entry: Pending = { ...input, token, freeText: input.freeText ?? false, resolve: resolveAnswer,
       timer: setTimeout(() => this.finish(token, null), this.timeoutMs) };
     this.pending.set(token, entry);
-    const buttons = (input.multiple ? [] : input.options).map((option, index) => ({
-      id: `${token}-${index}`,
-      render_data: { label: option.slice(0, 10), visited_label: '已选择', style: 1 },
-      action: { type: 1, permission: { type: 2 }, click_limit: 1, data: JSON.stringify({ r: token, i: index }) },
-      group_id: token,
-    }));
-    const keyboard: InlineKeyboard = { content: { rows: [] } };
-    for (let i = 0; i < buttons.length; i += 2) keyboard.content.rows.push({ buttons: buttons.slice(i, i + 2) });
-    const optionsText = input.options.map((label, i) => `${i + 1}. ${label}`).join('\n');
-    const text = `${input.text}\n\n${optionsText}\n\n回复 /answer ${token} 答案${input.multiple ? '（多选编号用逗号分隔）' : input.freeText ? '（可直接输入文字）' : '（选项编号）'}；仅本轮发起者可作答。`;
-    try {
-      try { await this.transport.sendMarkdown(input.target, text, buttons.length ? { keyboard } : undefined); }
-      catch {
-        // Some QQ bot accounts cannot render keyboards; numbered replies use the same request.
-        await this.transport.sendMarkdown(input.target, text);
-      }
-    } catch (error) { this.finish(token, null); throw error; }
+    if (!input.localOnly) {
+      const buttons = (input.multiple ? [] : input.options).map((option, index) => ({
+        id: `${token}-${index}`,
+        render_data: { label: option.slice(0, 10), visited_label: '已选择', style: 1 },
+        action: { type: 1, permission: { type: 2 }, click_limit: 1, data: JSON.stringify({ r: token, i: index }) },
+        group_id: token,
+      }));
+      const keyboard: InlineKeyboard = { content: { rows: [] } };
+      for (let i = 0; i < buttons.length; i += 2) keyboard.content.rows.push({ buttons: buttons.slice(i, i + 2) });
+      const optionsText = input.options.map((label, i) => `${i + 1}. ${label}`).join('\n');
+      const text = `${input.text}\n\n${optionsText}\n\n回复 /answer ${token} 答案${input.multiple ? '（多选编号用逗号分隔）' : input.freeText ? '（可直接输入文字）' : '（选项编号）'}；仅本轮发起者可作答。`;
+      try {
+        try { await this.transport.sendMarkdown(input.target, text, buttons.length ? { keyboard } : undefined); }
+        catch {
+          // Some QQ bot accounts cannot render keyboards; numbered replies use the same request.
+          await this.transport.sendMarkdown(input.target, text);
+        }
+      } catch (error) { this.finish(token, null); throw error; }
+    }
     const reply = await answer;
     if (!reply) return null;
     if (!reply.message || !this.readReplyContext) return reply.text;
@@ -78,18 +81,18 @@ export class InteractionBroker {
     try { data = JSON.parse(event.data); } catch { return false; }
     if (!data || typeof data.r !== 'string' || !Number.isInteger(data.i)) return false;
     const entry = this.pending.get(data.r);
-    if (!entry || !this.matches(entry, event.target, event.senderId)) return false;
+    if (!entry || entry.localOnly || !this.matches(entry, event.target, event.senderId)) return false;
     const label = entry.options[data.i!];
     if (label === undefined) return false;
     this.finish(entry.token, label);
     return true;
   }
 
-  text(message: IncomingMessage): boolean {
+  text(message: IncomingMessage, local = false): boolean {
     const text = message.text.trim();
-    if (/^\/(?:stop|new|reset|clear|model|compact|effort|preset)(?:\s|$)|^\/bot-/i.test(text)) return false;
+    if (/^\/(?:stop|new|reset|clear|model|compact|unarchive|restore|effort|preset)(?:\s|$)|^\/bot-/i.test(text)) return false;
     const explicit = answerCommand.exec(text);
-    const candidates = [...this.pending.values()].filter((entry) => this.matches(entry, message.target, message.senderId));
+    const candidates = [...this.pending.values()].filter((entry) => (local || !entry.localOnly) && this.matches(entry, message.target, message.senderId));
     const entry = explicit ? candidates.find((candidate) => candidate.token === explicit[1]) : candidates.length === 1 ? candidates[0] : undefined;
     if (!entry) return false;
     const raw = explicit ? (explicit[2] || '').trim() : text;

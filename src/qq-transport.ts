@@ -33,11 +33,19 @@ export interface IncomingInteraction {
   data: string;
 }
 
+export interface QQConnectionStatus {
+  state: Exclude<QQBot['connectionState'], 'idle'>;
+  heartbeatMs?: number;
+  reconnectAttempts: number;
+  reason?: string;
+}
+
 export interface ChatTransport extends QQBotSender {
   connect(onMessage: (message: IncomingMessage) => Promise<void>, onInteraction: (event: IncomingInteraction) => boolean): Promise<void>;
   close(): void;
   sendFile(target: ReplyTarget, path: string, fileName: string, sendAs?: FileSendMode): Promise<unknown>;
   groupMembers?(groupId: string, cursor?: string): Promise<Omit<GroupMemberPage, 'source'>>;
+  connectionStatus?(): QQConnectionStatus;
 }
 
 const mediaFileTypes = {
@@ -63,6 +71,10 @@ export class QQTransport implements ChatTransport {
   private stopping = false;
   private botUserId = '';
   private cancelConnect?: () => void;
+  private reconnectAttempts = 0;
+  private reconnectReason?: string;
+  private retryErrorAt = 0;
+  private staleHeartbeatAt?: number;
   onDisconnected?: (reason: string, willReconnect: boolean) => void;
   onConnected?: () => void;
 
@@ -97,7 +109,19 @@ export class QQTransport implements ChatTransport {
     });
     this.bot.use(contentSanitizer({ parseFaceTags: true }));
     this.bot.use(typingIndicator());
-    this.bot.on('error', (error) => logger.error(`QQ: ${error instanceof Error ? error.message : error}`));
+    this.bot.on('connection', (state, previous) => {
+      if (previous === 'connected') this.staleHeartbeatAt = this.bot.lastHeartbeatAt;
+      if (state === 'connected') { this.reconnectAttempts = 0; this.reconnectReason = undefined; this.retryErrorAt = 0; }
+    });
+    this.bot.on('error', (error) => {
+      const reason = error instanceof Error ? error.message : String(error);
+      logger.error(`QQ: ${reason}`);
+      if (this.stopping || !['connecting', 'resuming'].includes(this.bot.connectionState)) return;
+      this.reconnectAttempts++;
+      this.retryErrorAt = Date.now();
+      this.reconnectReason = /"code"\s*:\s*100016|invalid appid or secret/i.test(reason)
+        ? '登录凭据无效，请重新绑定机器人。' : reason.slice(0, 200);
+    });
     this.bot.on('ready', (data) => {
       const id = (data as { user?: { id?: string } })?.user?.id;
       if (typeof id === 'string') this.botUserId = id;
@@ -105,10 +129,24 @@ export class QQTransport implements ChatTransport {
     this.bot.on('resumed', () => { if (!this.stopping) this.onConnected?.(); });
     this.bot.on('disconnected', (event) => {
       if (!this.stopping) {
+        if (Date.now() - this.retryErrorAt > 2000) {
+          this.reconnectAttempts++;
+          this.reconnectReason = event.reason?.slice(0, 200) || `连接已断开（${event.code}）`;
+        }
+        this.retryErrorAt = 0;
         logger.warn(`QQ 连接中断: ${event.reason || event.code}, reconnect=${event.willReconnect}`);
         this.onDisconnected?.(event.reason || String(event.code), event.willReconnect);
       }
     });
+  }
+
+  connectionStatus(): QQConnectionStatus {
+    const sdkState = this.bot.connectionState;
+    const state = sdkState === 'idle' ? 'disconnected' : sdkState;
+    const heartbeatAt = this.bot.lastHeartbeatAt;
+    const heartbeatMs = state === 'connected' && heartbeatAt !== undefined && heartbeatAt !== this.staleHeartbeatAt && this.bot.ping >= 0
+      ? this.bot.ping : undefined;
+    return { state, heartbeatMs, reconnectAttempts: this.reconnectAttempts, reason: this.reconnectReason };
   }
 
   connect(onMessage: (message: IncomingMessage) => Promise<void>, onInteraction: (event: IncomingInteraction) => boolean): Promise<void> {

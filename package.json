@@ -1,6 +1,6 @@
 {
   "name": "codex-qqbot",
-  "version": "0.0.9",
+  "version": "0.1.0",
   "private": true,
   "description": "QQ private and group chat bridge for Codex, adapted from tencent-connect/dsh-qqbot.",
   "type": "module",
@@ -23,7 +23,7 @@
     "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@tencent-connect/qqbot-connector": "1.2.0",
-    "@tencent-connect/qqbot-nodejs": "^1.0.5",
+    "@tencent-connect/qqbot-nodejs": "1.1.0",
     "dompurify": "3.4.17",
     "marked": "18.1.2",
     "qrcode": "^1.5.4",

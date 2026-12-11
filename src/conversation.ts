@@ -29,8 +29,9 @@ export function conversationActivity(item: any): ConversationActivity | undefine
   }
   const labels: Record<string, [string, string]> = { commandExecution: ['command', '运行命令'], fileChange: ['files', '编辑文件'],
     mcpToolCall: ['tool', `使用 ${item.tool || '工具'}`], dynamicToolCall: ['tool', `使用 ${item.tool || '工具'}`],
-    imageGeneration: ['image', '生成图片'], webSearch: ['search', '搜索网页'], contextCompaction: ['context', '压缩上下文'], plan: ['plan', '计划'] };
-  const description = item.type === 'dynamicToolCall' && item.tool === 'qqbot_generate_image' ? labels.imageGeneration : labels[item.type];
+    imageGeneration: ['image', 'Codex 内置生图'], webSearch: ['search', '搜索网页'], contextCompaction: ['context', '压缩上下文'], plan: ['plan', '计划'] };
+  const description: [string, string] | undefined = item.type === 'dynamicToolCall' && item.tool === 'qqbot_generate_image'
+    ? ['image', 'OpenAI API 生图'] : labels[item.type];
   if (!description) return;
   const failed = item.status === 'failed' || item.status === 'declined' || item.success === false || Boolean(item.failure || item.error || item.result?.isError) ||
     item.type === 'commandExecution' && typeof item.exitCode === 'number' && item.exitCode !== 0;

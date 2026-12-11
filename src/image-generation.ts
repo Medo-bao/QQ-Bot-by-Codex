@@ -10,13 +10,20 @@ import type { Logger } from './types.ts';
 
 export const imageGenerationModels = ['gpt-image-2.6-sunburst', 'gpt-image-2.6-flare',
   'gpt-image-2.5-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2'] as const;
+export const imageGenerationModes = ['codex', 'api'] as const;
 
 export const imageGenerationConfigSchema = z.object({
-  mode: z.enum(['codex', 'api']).default('codex'),
+  mode: z.enum(imageGenerationModes).default('codex'),
+  delivery: z.enum(['inherit', 'automatic', 'manual']).default('inherit'),
+  imageOnly: z.boolean().default(false),
   model: z.enum(imageGenerationModels).default(imageGenerationModels[0]),
   keyFile: z.string().trim().refine((value) => !value || isAbsolute(value), 'OpenAI 密钥文件必须使用绝对路径。').default(''),
 });
 type ImageGenerationConfig = z.infer<typeof imageGenerationConfigSchema>;
+
+export function autoSendGeneratedImages(settings: Pick<ImageGenerationConfig, 'delivery'>, sendPresentedFiles: boolean): boolean {
+  return settings.delivery === 'inherit' ? sendPresentedFiles : settings.delivery === 'automatic';
+}
 
 export const imageSizes = ['1024x1024', '1536x1024', '1024x1536'] as const;
 export const imagePromptLimit = 32_000;

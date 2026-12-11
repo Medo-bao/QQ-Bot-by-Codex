@@ -3,11 +3,13 @@ import { join } from 'node:path';
 import { writeJson, type BotConfig } from './config.ts';
 import { z } from 'zod';
 import { normalizePermissions } from './permissions.ts';
+import { imageGenerationModes } from './image-generation.ts';
 import type { ContextUsage } from './context-usage.ts';
 
 export const sessionNameSchema = z.string().trim().max(80, '会话名称最多 80 个字符。');
 export const sessionSettingsSchema = z.object({
   model: z.string().trim(), modelProvider: z.string().trim(), cwd: z.string().trim(), preset: z.string().trim(),
+  imageMode: z.enum(['', ...imageGenerationModes]),
   effort: z.enum(['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']),
   prompt: z.string().nullable(),
   sandbox: z.enum(['', 'read-only', 'workspace-write', 'danger-full-access']),

@@ -1,5 +1,19 @@
 # 官方更新适配记录
 
+## 2026-12-11 · 0.5.6
+
+对照 [官方 0.5.6](https://github.com/tencent-connect/dsh-qqbot/releases/tag/0.5.6) 的提交 `2ff091ccda0fef6467b184ccc0998768d461182b`，适配到 Codex QQ Bot 0.1.0。
+
+| 上游改动 | 本地适配 |
+| --- | --- |
+| QQ 网关连接详情 | 使用腾讯 SDK 1.1.0，展示网关状态、心跳延迟和重连原因。 |
+| 排队与插话 | 使用 Codex 原生 `turn/steer`。任务发起人可补充同一回合，其他群成员继续排队。 |
+| 斜杠命令与配对码 | 私聊、群聊、命令使用各自的白名单，可通过本机设置页发放有效期 10 分钟的配对码。已有的访问设置继续生效。 |
+| 归档恢复与空闲回收 | 通过 `/unarchive` 或 `/restore` 恢复线程。空闲会话回收时间为 `0` 时保持订阅。 |
+| 视觉和宿主集成 | 沿用独立的视觉模型配置、Codex 内置生图、OpenAI 图片 API 和 Codex 桌面调度。 |
+
+## 2026-11-02 · 0.5.5
+
 核对日期：2026-11-02。上游：[tencent-connect/dsh-qqbot](https://github.com/tencent-connect/dsh-qqbot)，最新版本 0.5.5，提交 `a4a01fa9f122e187733fbd990c3d6a41e4d7e538`。
 
 本次范围为最初采用的 `ee980be2b45dc868bb7ea58babc45775e4c2a871` 之后的 20 个上游提交。QQ Bot 当前软件版本仍为 0.0.5。

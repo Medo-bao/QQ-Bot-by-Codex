@@ -2,7 +2,7 @@
 
 Use local Codex from QQ private chats, QQ groups and a desktop plugin interface to handle conversations, run tasks and deliver files.
 
-**Current version: 0.0.9** · [中文](README.md) · [Changelog](CHANGELOG_EN.md) · [Source release](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases/tag/v0.0.9)
+**Current version 0.1.0** · [中文](README.md) · [Changelog](CHANGELOG_EN.md) · [Published releases](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases)
 
 QQ Bot connects Tencent's QQ Bot SDK to a local Codex App Server and reuses your Codex login, model providers and tools. DSH is not required. Adapted from [tencent-connect/dsh-qqbot](https://github.com/tencent-connect/dsh-qqbot), under the MIT license.
 
@@ -32,6 +32,10 @@ The three dedicated TTS adapters synthesize the supplied text and wait for provi
 | Authenticated webpage reads | Read exact URLs through the desktop browser's existing login session, or inspect login state separately. |
 | Context management | Token usage, custom context-window lengths, native automatic compaction, manual compaction and reset feedback. |
 | Local management UI | Collapsible bot groups, conversation settings, a bottom AI composer and a separate direct-send dialog. |
+
+Under **Settings → Images and files → Image generation**, choose **Codex built-in** or **OpenAI Images API** as the default. The built-in option uses the available tools with your Codex sign-in. The API uses the model and key configured here. Individual conversations can choose their own mode, effective from the next turn in the same conversation.
+
+Generated images can be sent automatically, delivered on request, or follow the file delivery setting. With **Mute AI text replies on QQ** enabled, AI replies and pending confirmations are available in the plugin conversation from the next turn.
 
 QQ role prompts are isolated from desktop personalization instructions. A shared background process serves multiple Codex chats. Loading the plugin can reconnect a bound bot when auto-start is enabled.
 
@@ -74,6 +78,8 @@ Reopen Codex or refresh its plugins, select **QQ Bot**, and ask to set it up. MC
 
 Group context depends on events delivered by QQ. To record messages without a mention, enable the corresponding QQ platform capability. The plugin records received messages permitted by its access rules.
 
+Access settings include a separate allowlist for QQ slash commands. Send a pairing code to the bot in the corresponding QQ conversation to join the private, group, or command allowlist. Codes expire after ten minutes. The Connection tab shows gateway status, heartbeat latency, and reconnect details.
+
 ## Everyday use
 
 ### Conversations and settings
@@ -81,6 +87,8 @@ Group context depends on events delivered by QQ. To record messages without a me
 Select a private chat or group in the sidebar. The bottom composer continues the same AI conversation and syncs replies to QQ. Rename it with the pencil icon. Conversation settings override the global model, effort, workspace, permissions, prompts or context length.
 
 Changing a role or preset starts fresh context while retaining the old archive. Automatic compaction uses Codex's native policy; manual compaction and reset expose progress. Permission modes match the desktop choices. Full access stops per-operation approval prompts; requests for missing information remain available.
+
+In Runtime settings, messages queue by default. In steer mode, follow-up messages from the requester are added to the active Codex turn. Messages from other group members continue to queue. Set the idle session timeout to `0` to keep idle sessions subscribed.
 
 ### Send text and attachments directly
 
@@ -122,6 +130,7 @@ Use `action="status"` only for login questions. It distinguishes signed in, sign
 | --- | --- |
 | `/new`, `/reset`, `/clear` | Reset context while retaining settings and archived history |
 | `/compact` | Manually compact context |
+| `/unarchive`, `/restore` | Restore the archived Codex thread linked to the current QQ conversation |
 | `/model`, `/model <model>` | Inspect or change the model |
 | `/preset`, `/preset <id>`, `/preset reset` | Inspect, select or restore a preset |
 | `/effort`, `/effort high` | Inspect or change reasoning effort |

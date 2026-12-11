@@ -69,7 +69,7 @@ export async function startMcp(): Promise<void> {
     server.registerTool('qqbot_ui', {
       title: 'QQ Bot 页面操作',
       description: 'Settings app backend. Called only by the plugin UI, never by the model.',
-      inputSchema: { action: z.enum(['status', 'configure', 'bind', 'cancelBind', 'unbind', 'credentials', 'liveCredentials', 'live', 'start', 'stop', 'models', 'catalog', 'account', 'login', 'qr', 'session', 'shutdown']), payload: z.record(z.string(), z.unknown()).optional() },
+      inputSchema: { action: z.enum(['status', 'configure', 'pairing', 'bind', 'cancelBind', 'unbind', 'credentials', 'liveCredentials', 'live', 'start', 'stop', 'models', 'catalog', 'account', 'login', 'qr', 'session', 'shutdown']), payload: z.record(z.string(), z.unknown()).optional() },
       _meta: { ui: { visibility: ['app'] } },
     }, ({ action, payload }, extra) => execute(action, payload || {}, extra._meta));
     server.registerTool('qqbot_start', { title: '启动 QQ Bot', description: 'Start the configured QQ connection and route authorized QQ messages into independent local Codex sessions. Requires previously saved QQ credentials.', inputSchema: {} }, () => execute('start'));

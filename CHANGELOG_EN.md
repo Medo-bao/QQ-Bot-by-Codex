@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0 - 2026-12-11
+
+- Port changes from Tencent `dsh-qqbot` 0.5.6 and upgrade the QQ SDK to 1.1.0. Connection settings show gateway state, heartbeat latency, and reconnect details.
+- Queue messages by default and offer a steer mode. Follow-ups from the requester enter the active Codex turn. Messages from other group members continue to queue.
+- Add a separate allowlist for slash commands. Ten-minute pairing codes can admit private chats, groups, or command users to their corresponding allowlists.
+- Restore the original Codex thread with `/unarchive` or `/restore`. Set the idle timeout to `0` to keep idle sessions subscribed.
+- Read Zstandard-compressed Codex session logs and preserve thread history when refreshing existing tool indexes.
+- Select Codex image generation or the OpenAI Images API globally or per conversation. Generated images can send automatically, on demand, or according to file delivery settings. AI text replies to QQ can be muted separately.
+
 ## 0.0.9 - 2026-11-25
 
 - Conversation history and JSON archives attribute uploaded images to the message that contained them. Quoted images and earlier group images remain available to the model.

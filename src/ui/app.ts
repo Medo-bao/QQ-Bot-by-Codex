@@ -65,6 +65,9 @@ const fields: Record<string, Field[]> = {
     { path: 'access.groupMode', label: '群聊访问', kind: 'select', options: ['disabled', 'allowlist', 'open'] },
     { path: 'access.c2cAllow', label: '允许的用户 OpenID', kind: 'lines', help: '每行一个。' },
     { path: 'access.groupAllow', label: '允许的群 OpenID', kind: 'lines', help: '每行一个。' },
+    { path: 'access.commandMode', label: '斜杠命令权限', kind: 'select', options: ['open', 'allowlist', 'disabled'],
+      help: '命令权限适用于已允许的 QQ 对话。' },
+    { path: 'access.commandAllow', label: '命令白名单 OpenID', kind: 'lines', help: '按命令发送者的 OpenID 判断，每行一个。' },
   ],
   modelFields: [
     { path: 'modelProvider', label: '模型提供商', list: 'providers', help: '留空继承 Codex；可选择已配置的提供商。' },
@@ -83,7 +86,11 @@ const fields: Record<string, Field[]> = {
     { path: 'historyLimit', label: '每轮补充的群聊历史条数', kind: 'number', help: '按群持久保存，补入完整消息和机器人回复；0 表示不额外补入。回复是否触发由上方群聊开关决定。' },
   ],
   imageModeFields: [
-    { path: 'imageGeneration.mode', label: '生成方式', kind: 'select', options: ['codex', 'api'] },
+    { path: 'imageGeneration.mode', label: '默认生图方式', kind: 'select', options: ['codex', 'api'] },
+    { path: 'imageGeneration.delivery', label: '生成图发送方式', kind: 'select', options: ['inherit', 'automatic', 'manual'],
+      help: '自动发图会在生成后发送到 QQ。按需发送可由工具或你本人交付图片。' },
+    { path: 'imageGeneration.imageOnly', label: '关闭 QQ 的 AI 文字回复', kind: 'boolean', wide: true,
+      help: '开启后，AI 回复和待确认事项在插件会话中查看。从下一轮生效。' },
   ],
   imageApiFields: [
     { path: 'imageGeneration.model', label: 'API 生图模型', kind: 'select' },
@@ -101,7 +108,8 @@ const fields: Record<string, Field[]> = {
     { path: 'vision.maxBytes', label: '视觉输入大小上限（字节）', kind: 'number' },
     { path: 'vision.maxOutputChars', label: '图片分析回复字符上限', kind: 'number' },
     { path: 'vision.timeoutMs', label: '图片分析超时（毫秒）', kind: 'number' },
-    { path: 'sendFile.sendPresentedFiles', label: '自动发送生成图片和回复中的交付文件', kind: 'boolean', wide: true },
+    { path: 'sendFile.sendPresentedFiles', label: '自动发送回复中的交付文件', kind: 'boolean', wide: true,
+      help: '选择「跟随文件发送设置」时，此开关也控制生成图的自动发送。' },
     { path: 'sendFile.restrictPaths', label: '限制文件发送目录', kind: 'boolean', wide: true, help: '开启时隔离其他会话的归档。完全访问会话可将外部文件自动归档到当前会话后发送，受限会话仍遵守目录白名单。' },
     { path: 'sendFile.maxFiles', label: '单轮最多发送文件数', kind: 'number' },
     { path: 'sendFile.extraRoots', label: '额外允许发送的目录', kind: 'lines', wide: true, help: '工作目录和媒体目录已自动允许；每行一个绝对目录。' },
@@ -118,7 +126,9 @@ const fields: Record<string, Field[]> = {
     { path: 'webSearch', label: '网页搜索', kind: 'select', options: ['live', 'cached', 'indexed', 'disabled'] },
     { path: 'contextWindow', label: '默认上下文长度（Tokens）', kind: 'number', min: 0, help: '0 跟随 Codex 模型配置，例如可设置 128000。保存后下次回复生效；请勿超过模型支持的上限，实际可用容量以返回统计为准。' },
     { path: 'desktopControl', label: '允许访问 Codex 桌面会话与网页', kind: 'boolean', wide: true, help: '允许完全访问的 QQ 会话调度已有桌面会话、只读读取内置浏览器中的网页和检查登录状态。目标会话沿用原有设置，网页访问保留原生账号和网站权限校验。' },
-    { path: 'sessionIdleTimeout', label: '空闲会话回收（毫秒）', kind: 'number' },
+    { path: 'sessionIdleTimeout', label: '空闲会话回收（毫秒）', kind: 'number', min: 0, help: '填 0 可关闭闲置回收，默认 30 分钟。' },
+    { path: 'messageHandling', label: '消息处理方式', kind: 'select', options: ['queue', 'steer'],
+      help: '插话会把同一发起人的新消息补充到当前任务。群里其他人的消息按队列处理。' },
     { path: 'processingTimeoutMs', label: '单次任务超时（毫秒）', kind: 'number' },
     { path: 'askTimeoutMs', label: '问题与审批等待时间（毫秒）', kind: 'number' },
     { path: 'maxQueue', label: '每个会话最大排队数', kind: 'number' },
@@ -127,8 +137,13 @@ const fields: Record<string, Field[]> = {
   advancedFields: [{ path: 'codexCommand', label: 'Codex 可执行文件', wide: true }, { path: 'codexArgs', label: 'App Server 附加启动参数', kind: 'lines', wide: true, help: '每行一个参数。' }],
 };
 const labels: Record<string, string> = { '': '跟随默认', http: 'HTTP 流式（稳定优先）', auto: '由 Codex 自动选择', enabled: '允许', live: '实时搜索', cached: '缓存搜索', indexed: '索引搜索', allowlist: '仅白名单', open: '开放', disabled: '关闭', 'on-request': '由 Codex 请求确认', untrusted: '不可信操作需要确认', never: '不请求确认', user: '由我批准', auto_review: 'Codex 自动审核', 'workspace-write': '可写工作目录', 'read-only': '只读', 'danger-full-access': '完全访问' };
-labels.codex = 'Codex 默认';
-labels.api = 'OpenAI API';
+labels.codex = 'Codex 内置';
+labels.api = 'OpenAI 图片 API';
+labels.inherit = '跟随文件发送设置';
+labels.automatic = '自动发图';
+labels.manual = '按需发图';
+labels.queue = '排队';
+labels.steer = '插话';
 const get = (object: any, path: string): any => path.split('.').reduce((value, key) => value?.[key], object);
 const set = (object: any, path: string, value: any) => { const keys = path.split('.'); const final = keys.pop()!; const owner = keys.reduce((value, key) => value[key] ||= {}, object); owner[final] = value; };
 const settingPaths = new Map<string, string[]>();
@@ -223,6 +238,7 @@ function updateHeader(): void {
     bind: phase === 'starting' || phase === 'saving',
     cancelBind: !['starting', 'waiting', 'saving'].includes(phase), unbind: !ready,
   };
+  $<HTMLButtonElement>('issuePairing').disabled = working || exited || !ready;
   for (const [name, [label, pending]] of Object.entries(connectionActions)) {
     const control = $<HTMLButtonElement>(name);
     control.disabled = working || exited || Boolean(unavailable[name]);
@@ -341,12 +357,11 @@ function field(spec: Field, object: any, changed: () => void): HTMLElement {
 function renderImageMode(): void {
   const settings = draft.imageGeneration;
   const useApi = settings?.mode === 'api';
-  $('imageApiOptions').hidden = !useApi;
-  const help = useApi ? '通过 OpenAI 项目生成图片，按 API 用量计费。保存后从下一轮生效。'
-    : '使用 Codex 自带的图片工具。保存后从下一轮生效。';
-  showFeedback($('imageModeHelp'), help);
-  if (!useApi) return;
-  const keyFile = settings.keyFile?.trim() || '';
+  if (useApi && state?.config.imageGeneration?.mode !== 'api') $<HTMLDetailsElement>('imageApiOptions').open = true;
+  const autoSend = settings?.delivery === 'automatic' || (settings?.delivery || 'inherit') === 'inherit' && draft.sendFile?.sendPresentedFiles;
+  const help = useApi ? 'API 生图使用下方的模型和密钥，按 API 用量计费。' : '内置生图使用当前 Codex 登录和可用工具。';
+  showFeedback($('imageModeHelp'), `${help} ${autoSend ? '生成图将自动发到 QQ。' : '生成图按需发送。'} 保存后从下一轮生效。`);
+  const keyFile = settings?.keyFile?.trim() || '';
   const saved = state?.config.imageGeneration;
   if (keyFile !== (saved?.keyFile || '')) showFeedback($('imageKeyStatus'), '保存后检查密钥来源。', 'pending');
   else if (saved?.keySource === 'file') showFeedback($('imageKeyStatus'), '已读取本机密钥文件。', 'success');
@@ -358,6 +373,7 @@ function renderImageMode(): void {
 function renderForm(): void {
   for (const [container, specs] of Object.entries(fields)) $(container).replaceChildren(...specs.map((spec) => field(
     spec.path === 'imageGeneration.model' ? { ...spec, options: draft.imageGeneration?.models || [] } : spec, draft, markDirty)));
+  if (draft.imageGeneration?.mode === 'api') $<HTMLDetailsElement>('imageApiOptions').open = true;
   renderImageMode();
   globalPermissionPicker = permissionPicker(draft, $('tab-runtime'), markDirty);
   $('globalPermissions').replaceChildren(globalPermissionPicker.element);
@@ -1059,9 +1075,10 @@ function openSessionSettings(session: any): void {
   const overrides = ['modelProvider', 'effort', 'preset', 'cwd', 'sandbox', 'approvalPolicy', 'approvalsReviewer', 'networkAccess', 'webSearch'].some((name) => Boolean(value[name])) || Boolean(model) || value.prompt != null || value.contextWindow != null;
   const settings = { model, modelProvider: value.modelProvider || '', effort: value.effort || '', preset: value.preset || '', cwd: value.cwd || '',
     sandbox: value.sandbox || '', approvalPolicy: value.approvalPolicy || '', approvalsReviewer: value.approvalsReviewer || '', networkAccess: value.networkAccess || '', webSearch: value.webSearch || '',
-    followGlobal: !overrides, useCustomPrompt: value.prompt != null, prompt: value.prompt || '', contextWindow: value.contextWindow ?? state.config.contextWindow ?? 0 };
+    followGlobal: !overrides, useCustomPrompt: value.prompt != null, prompt: value.prompt || '', contextWindow: value.contextWindow ?? state.config.contextWindow ?? 0,
+    imageMode: value.imageMode || '' };
   const editor = document.createElement('div'); editor.className = 'session-settings';
-  const intro = document.createElement('p'); intro.className = 'notice'; intro.textContent = '默认跟随 QQ Bot 全局设置。关闭后可单独覆盖，留空的项目仍跟随全局。';
+  const intro = document.createElement('p'); intro.className = 'notice'; intro.textContent = '对话与执行设置默认跟随全局。会话可单独选择生图方式。';
   const grid = document.createElement('div'); grid.className = 'fields';
   const note = document.createElement('p'); note.className = 'notice'; note.id = 'sessionSaveStatus'; note.textContent = '修改提示词或预设会开始新上下文，原线程历史保留。';
   const save = document.createElement('button'); save.id = 'saveSession'; save.className = 'primary'; save.textContent = '保存会话设置'; save.disabled = true;
@@ -1107,9 +1124,16 @@ function openSessionSettings(session: any): void {
   for (const input of grid.querySelectorAll<HTMLSelectElement>('select')) input.options[0]!.textContent = '跟随全局';
   for (const name of ['modelProvider', 'model', 'cwd']) grid.querySelector<HTMLInputElement>(`[data-field="${name}"]`)!.placeholder = state.config[name] || '跟随全局';
   syncDisabled();
+  const imageModeField = field({ path: 'imageMode', label: '本会话生图方式', kind: 'select', options: ['', 'codex', 'api'],
+    help: `全局默认是${labels[state.config.imageGeneration?.mode] || labels.codex}。API 模型和密钥在「图片与文件」配置。` }, settings, changed);
   const actions = document.createElement('div'); actions.className = 'dialog-actions';
   const reset = document.createElement('button'); reset.textContent = '恢复全局设置';
-  reset.onclick = () => { settings.followGlobal = true; (grid.querySelector('[data-field="followGlobal"]') as HTMLInputElement).checked = true; changed(); };
+  reset.onclick = () => {
+    settings.followGlobal = true;
+    (grid.querySelector('[data-field="followGlobal"]') as HTMLInputElement).checked = true;
+    settings.imageMode = imageModeField.querySelector('select')!.value = '';
+    changed();
+  };
   const buttons = document.createElement('div'); buttons.className = 'row';
   const discard = document.createElement('button'); discard.id = 'discardSessionSettings'; discard.textContent = '放弃修改'; discard.disabled = true;
   discard.onclick = () => { dirtySessions.delete(key); sessionEditors.delete(key); dialog.close(); };
@@ -1125,7 +1149,7 @@ function openSessionSettings(session: any): void {
     const submitted = revision;
     save.dataset.saving = 'true'; save.disabled = true; discard.disabled = true; save.textContent = '保存中…'; note.textContent = '正在保存会话设置…'; note.classList.remove('form-error');
     try {
-      const result = await action('session', { scope: session.scope, target_id: session.peerId, action: 'configure', settings: values }, '会话设置已保存');
+      const result = await action('session', { scope: session.scope, target_id: session.peerId, action: 'configure', settings: { ...values, imageMode: settings.imageMode } }, '会话设置已保存');
       if (result && revision === submitted && sessionEditors.get(key) === editor) { dirtySessions.delete(key); sessionEditors.delete(key); if (dialog.contains(save)) dialog.close(); }
       else if (result) note.textContent = '已保存提交的设置，仍有修改尚未保存。';
       else { note.textContent = $('error').textContent || '当前有其他操作正在进行，请稍后重试。'; note.classList.add('form-error'); }
@@ -1146,7 +1170,7 @@ function openSessionSettings(session: any): void {
   const progress = document.createElement('p'); progress.id = 'contextOperationStatus'; progress.className = 'context-operation'; progress.setAttribute('role', 'status');
   const help = document.createElement('p'); help.className = 'notice'; help.textContent = '自动压缩由 Codex 原生机制管理，无需设置开关或比例阈值。也可手动压缩历史，聊天记录仍然保留。重置上下文会中止当前任务，让下一条消息开始新会话，保留历史存档和会话设置。';
   management.append(progress, help);
-  editor.append(intro, grid, note, actions, management); $('sessionSettingsBody').replaceChildren(editor); dialog.showModal(); renderContextOperation(session);
+  editor.append(intro, grid, imageModeField, note, actions, management); $('sessionSettingsBody').replaceChildren(editor); dialog.showModal(); renderContextOperation(session);
 }
 
 function openRenameSession(session: any): void {
@@ -1178,11 +1202,18 @@ async function readStatus(discardAt?: number): Promise<boolean> {
     const latestConfig = structuredClone(state.config); delete latestConfig.credentialsConfigured;
     if (!draft || discardAt === draftRevision || !dirty && JSON.stringify(draft) !== JSON.stringify(latestConfig)) adoptSettings(latestConfig);
     else renderImageMode();
-    $('connectionStatus').textContent = state.connected ? 'QQ Bot 已连接' : state.reconnecting ? 'QQ Bot 正在重新连接' : state.running ? '连接中' : '连接未启动';
+    const gateway = state.connection;
+    const gatewayState = gateway?.state || (state.connected ? 'connected' : state.reconnecting ? 'resuming' : state.running ? 'connecting' : 'disconnected');
+    const gatewayLabel: Record<string, string> = { connected: 'QQ Bot 已连接', connecting: 'QQ Bot 连接中', resuming: 'QQ Bot 正在重新连接', disconnected: 'QQ Bot 离线' };
+    $('connectionStatus').textContent = gatewayLabel[gatewayState] || gatewayLabel.disconnected!;
     $('connectionStatus').dataset.connected = String(Boolean(state.connected));
     const phase = state.binding || { phase: 'idle' };
     const phaseLabel: Record<string, string> = { idle: state.config.credentialsConfigured ? `已保存机器人 ${state.config.appId}` : '尚未绑定机器人', starting: '正在获取二维码…', waiting: '请用手机 QQ 扫码连接', expired: '二维码已过期，请刷新扫码', saving: '正在保存凭据…', bound: '已绑定并连接', failed: `绑定失败：${phase.reason}` };
-    $('bindingStatus').textContent = phaseLabel[phase.phase] || phase.phase;
+    const details = [phaseLabel[phase.phase] || phase.phase];
+    if (Number.isFinite(gateway?.heartbeatMs)) details.push(`心跳 ${gateway.heartbeatMs} ms`);
+    if (gateway?.reconnectAttempts) details.push(`重连 ${gateway.reconnectAttempts} 次`);
+    if (gateway?.reason) details.push(gateway.reason);
+    $('bindingStatus').textContent = details.join(' · ');
     const qrUrl: string = phase.qrUrl || '';
     if (qrUrl !== lastQr) {
       lastQr = qrUrl;
@@ -1418,6 +1449,16 @@ function bindEvents(): void {
     else void refresh().then(() => { const session = state.sessions.find((item: any) => sessionKey(item) === selectedSession); if (session) void loadConversation(session, undefined, true); });
   };
   for (const name of ['start', 'stop', 'bind', 'cancelBind', 'unbind']) $(name).onclick = () => { void action(name); };
+  $('issuePairing').onclick = async () => {
+    const scope = $<HTMLSelectElement>('pairingScope').value;
+    const result = await action('pairing', { scope });
+    if (!result?.code) return;
+    const input = $<HTMLInputElement>('pairingCode');
+    input.value = result.code;
+    $('pairingResult').hidden = false;
+    input.select();
+  };
+  $('pairingScope').onchange = () => { $('pairingResult').hidden = true; };
   $('save').onclick = async () => {
     if (savingGlobal || readingSettings || busy || !dirty) return;
     const invalid = document.querySelector<HTMLInputElement>('.tab [data-field]:invalid');
@@ -1438,6 +1479,7 @@ function bindEvents(): void {
       const value = get(draft, path);
       set(patch, path, path === 'effort' && !value ? null : structuredClone(value));
     }
+    if (patch.access) patch.accessBaseline = structuredClone(savedDraft.access);
     submittedModules = new Set(changedModules.keys());
     saveFeedback = undefined;
     const submitted = draftRevision; savingGlobal = true; updateHeader();

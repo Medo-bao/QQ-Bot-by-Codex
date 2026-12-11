@@ -49,15 +49,25 @@ async function execute(threadId, turnId, input) {
     const folder = join(process.env.CODEX_HOME, 'generated_images', threadId); mkdirSync(folder, { recursive: true });
     const file = join(folder, turnId + '.png'); writeFileSync(file, 'generated output fixture');
     const turn = histories[threadId].find(item => item.id === turnId);
+    if (text.includes('with-reply')) {
+      const progress = { id: 'image-progress-' + turnId, type: 'agentMessage', phase: 'commentary', text: '准备画图。' };
+      const earlyReply = { id: 'image-early-' + turnId, type: 'agentMessage', phase: 'final_answer', text: '即将生成图片。' };
+      turn.items.push(progress, earlyReply);
+      notify('item/completed', { ...common, item: progress });
+      notify('item/agentMessage/delta', { ...common, itemId: earlyReply.id, delta: earlyReply.text });
+      notify('item/completed', { ...common, item: earlyReply });
+    }
     const image = { id: 'auto-image-' + turnId, type: 'imageGeneration', status: text.includes('failed-generation') ? 'failed' : 'completed',
       savedPath: file, ...(text.includes('failed-generation') ? { failure: { message: 'fixture generation failed' } } : {}) };
     turn.items.push(image); saveHistory();
     if (!text.includes('terminal-only')) notify('item/completed', { ...common, item: image });
     if (text.includes('hold-image')) await ask('item/tool/requestUserInput', { ...common, itemId: 'image-hold', questions: [{ id: 'continue', question: '图像事件已完成，等待结束回合', isOther: false, isSecret: false, options: [{ label: '继续', description: '结束本轮' }] }] });
     if (text.includes('explicit-send')) {
-      const sent = await ask('item/tool/call', { ...common, callId: 'explicit-auto-image', tool: 'qqbot_send_file', arguments: { file_path: file } });
+      const sent = await ask('item/tool/call', { ...common, callId: 'explicit-auto-image', tool: 'qqbot_send_file', arguments: { file_path: pathToFileURL(file).href } });
       trace({ autoImageExplicit: sent });
     }
+    if (text.includes('with-reply')) turn.items.push({ id: 'image-reply-' + turnId, type: 'agentMessage', phase: 'final_answer',
+      text: image.failure ? '生成图片失败。' : '图片生成完成。' });
     turn.status = 'completed'; saveHistory(); usage(threadId, turnId);
     notify('turn/completed', { threadId, turn }); turns.delete(threadId); return;
   }
@@ -92,6 +102,14 @@ async function execute(threadId, turnId, input) {
     const item = { id: 'openai-image-' + turnId, type: 'dynamicToolCall', tool: 'qqbot_generate_image', status: image.success ? 'completed' : 'failed', ...image };
     histories[threadId].find(turn => turn.id === turnId).items.push(item); saveHistory();
     notify('item/completed', { ...common, item });
+    if (image.success) {
+      const file = JSON.parse(image.contentItems[0].text.split('\n')[1]).path;
+      if (text.includes('link-result')) generatedFile = file;
+      if (text.includes('explicit-send')) {
+        const sent = await ask('item/tool/call', { ...common, callId: 'explicit-openai-image', tool: 'qqbot_send_file', arguments: { file_path: file } });
+        trace({ openaiImageExplicit: sent });
+      }
+    }
   }
   if (text.includes('gpt-live-check')) {
     const speech = await ask('item/tool/call', { ...common, callId: 'gpt-live-audio', tool: 'qqbot_live', arguments: {
@@ -334,6 +352,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       (histories[params.threadId] ||= []).push({ id: turnId, status: 'inProgress', items: [{ id: 'user-' + turnId, type: 'userMessage', content: params.input }] }); saveHistory();
       notify('turn/started', { threadId: params.threadId, turn: { id: turnId, status: 'inProgress', items: [] } });
       result(message.id, { turn: { id: turnId, status: 'inProgress', items: [] } });
+      void execute(params.threadId, turnId, params.input).catch((error) => notify('turn/completed', { threadId: params.threadId, turn: { id: turnId, status: 'failed', error: { message: error.message }, items: [] } }));
+      break;
+    }
+    case 'turn/steer': {
+      const turnId = turns.get(params.threadId);
+      const replyError = (code, error) => send({ id: message.id, error: { code, message: error } });
+      if (!turnId) { replyError(-32600, 'no active turn to steer'); break; }
+      if (turnId !== params.expectedTurnId) { replyError(-32600, `expected active turn id ${params.expectedTurnId} but found ${turnId}`); break; }
+      const text = params.input.find(item => item.type === 'text')?.text.split('\n').at(-1);
+      if (text === 'fixture-unsupported-steer') { replyError(-32601, 'Unsupported fixture method'); break; }
+      const turn = histories[params.threadId].find(item => item.id === turnId);
+      turn.items.push({ id: 'steered-' + randomUUID(), type: 'userMessage', content: params.input }); saveHistory();
+      if (text === 'fixture-unconfirmed-steer') { replyError(-32603, 'fixture acknowledgement failed'); break; }
+      result(message.id, { turnId });
       void execute(params.threadId, turnId, params.input).catch((error) => notify('turn/completed', { threadId: params.threadId, turn: { id: turnId, status: 'failed', error: { message: error.message }, items: [] } }));
       break;
     }

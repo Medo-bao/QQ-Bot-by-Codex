@@ -1,12 +1,13 @@
 import { existsSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { pluginVersion } from './version.ts';
-import { basename } from 'node:path';
+import { basename, isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import type { BotConfig } from './config.ts';
-import { CodexClient, type RpcMessage } from './codex-client.ts';
+import { CodexClient, CodexRpcError, type RpcMessage } from './codex-client.ts';
 import { InteractionBroker } from './interactions.ts';
-import { MediaStore, fileDeliveryName, fileSendKind, fileSendModeSchema, type CodexInput } from './media.ts';
+import { MediaStore, fileDeliveryName, fileSendKind, fileSendModeSchema, localFilePath, type CodexInput } from './media.ts';
 import type { ChatTransport, IncomingInteraction, IncomingMessage } from './qq-transport.ts';
 import { SessionStore, sessionNameSchema, sessionSettingsSchema, sessionPermissions, type SessionSettings } from './session-store.ts';
 import { promptPolicyVersion } from './prompt-policy.ts';
@@ -16,7 +17,7 @@ import { assistantText, fileCitations } from './message-format.ts';
 import { StreamingWriter } from './transport/streaming-writer.ts';
 import { fileSendModes, type DirectMentions, type FileSendMode, type GroupMemberPage, type Logger, type ReplyTarget } from './types.ts';
 import { bundledImagePython, describeImage } from './vision.ts';
-import { generateOpenAIImage, imageGenerationInput, imagePromptLimit, imageSizes } from './image-generation.ts';
+import { autoSendGeneratedImages, generateOpenAIImage, imageGenerationInput, imagePromptLimit, imageSizes } from './image-generation.ts';
 import { localMessagePrefix, qqMessagePrefix, storageMessagePrefix, sentFilePrefix, generatedImagePrefix, groupContextPrefix, referenceMessagePrefix, userMessage, conversationActivity, turnFailureMessage, type ConversationMessage, type ConversationActivity } from './conversation.ts';
 import { ConversationStorage } from './storage.ts';
 import { GroupContextStore, type GroupContextEntry } from './group-context.ts';
@@ -32,6 +33,8 @@ interface AgentMessage {
   writer?: StreamingWriter;
   delivered: boolean;
 }
+type TurnImageSettings = BotConfig['imageGeneration'] & { autoSend: boolean };
+interface PreparedMessage { inputText: string; inputs: CodexInput[] }
 interface ActiveTurn {
   id?: string;
   senderId: string;
@@ -39,6 +42,8 @@ interface ActiveTurn {
   done: () => void;
   fail: (error: Error) => void;
   chain: Promise<void>;
+  steerQueue?: Promise<void>;
+  ending?: boolean;
   messages: Map<string, AgentMessage>;
   activities: Map<string, ConversationActivity>;
   itemOrder: Map<string, number>;
@@ -53,7 +58,7 @@ interface ActiveTurn {
   interruptSent?: boolean;
   abort: AbortController;
   inputText: string;
-  imageGeneration?: BotConfig['imageGeneration'];
+  imageGeneration?: TurnImageSettings;
 }
 export class QQDeliveryError extends Error {
   constructor(message: string, readonly remainingText?: string) { super(message); }
@@ -64,7 +69,7 @@ interface ContextOperation {
   automatic?: boolean;
   turnId?: string;
 }
-interface Peer extends Pick<SessionSettings, 'sandbox' | 'approvalPolicy' | 'approvalsReviewer' | 'networkAccess' | 'webSearch' | 'contextWindow'> {
+interface Peer extends Pick<SessionSettings, 'sandbox' | 'approvalPolicy' | 'approvalsReviewer' | 'networkAccess' | 'webSearch' | 'contextWindow' | 'imageMode'> {
   key: string;
   name: string;
   target: ReplyTarget;
@@ -95,6 +100,8 @@ interface Peer extends Pick<SessionSettings, 'sandbox' | 'approvalPolicy' | 'app
 
 const fileParameters = { type: 'object', properties: { file_path: { type: 'string', description: 'Absolute path of a local file to deliver to the current QQ conversation.' },
   send_as: { type: 'string', enum: [...fileSendModes], default: 'auto', description: 'Use image (or omit send_as) for pictures and animated GIFs. It uploads the original GIF bytes as a QQ image. Use file when the person explicitly wants a downloadable attachment. Auto sends ordinary MP3 as a file and SILK/AMR as voice.' } }, required: ['file_path'], additionalProperties: false };
+const qqCommands = new Set(['/new', '/reset', '/clear', '/stop', '/model', '/preset', '/effort', '/compact', '/unarchive', '/restore',
+  '/bot-status', '/bot-ping', '/bot-version', '/bot-me', '/bot-help', '/answer']);
 export const dynamicTools = [
   { type: 'function', name: 'qqbot_send_file', description: 'Send existing local media or files to the current QQ conversation. For a GIF or other picture, use send_as=image so it appears as an image message. Use voice for a requested voice message. Ordinary MP3 defaults to a downloadable file. If QQ rejects a voice message for its duration, do not retry the unchanged clip or switch to a file without the user agreeing.', inputSchema: fileParameters },
   { type: 'function', name: 'qqbot_ask_question', description: 'Ask the current QQ user a question and wait for their choice or free text. Set multiple=true to accept several numbered choices.', inputSchema: { type: 'object', properties: { question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } }, multiple: { type: 'boolean' } }, required: ['question'], additionalProperties: false } },
@@ -137,7 +144,8 @@ export class QQBridge {
     readonly client: CodexClient, private readonly logger: Logger,
     private readonly desktop?: (target: ReplyTarget, params: Record<string, unknown>) => Promise<unknown>,
     private readonly inspectBrowser?: (target: ReplyTarget, url: string, action?: string, maxChars?: number) => Promise<unknown>,
-    private readonly liveAudio?: (target: ReplyTarget, params: Record<string, unknown>, signal: AbortSignal, allowExcerpt?: boolean) => Promise<unknown>) {
+    private readonly liveAudio?: (target: ReplyTarget, params: Record<string, unknown>, signal: AbortSignal, allowExcerpt?: boolean) => Promise<unknown>,
+    private readonly claimPairing?: (message: IncomingMessage) => string | undefined) {
     this.sessions = new SessionStore(directory);
     this.broker = new InteractionBroker(transport, config.askTimeoutMs, message => this.questionReplyContext(message));
     this.media = new MediaStore(directory, config);
@@ -176,7 +184,7 @@ export class QQBridge {
       await this.media.cleanup(this.storage.paths(peer.target).attachments);
     }
     await this.transport.connect((message) => this.handleMessage(message), (event) => this.handleInteraction(event));
-    this.idleTimer = setInterval(() => { void this.evictIdle(); }, Math.min(this.config.sessionIdleTimeout, 60000));
+    this.idleTimer = setInterval(() => { void this.evictIdle(); }, Math.min(this.config.sessionIdleTimeout || 60000, 60000));
     this.idleTimer.unref();
     await this.media.cleanup();
   }
@@ -186,29 +194,33 @@ export class QQBridge {
       threadId: peer.threadId, model: peer.model || '(Codex default)', modelProvider: peer.modelProvider, effort: peer.effort, preset: peer.preset, activePreset: peer.activePreset,
       cwd: peer.cwd || '', prompt: peer.prompt ?? null, promptPolicyVersion: peer.promptPolicyVersion,
       previousThreadId: peer.previousThreadId, settings: { model: peer.model, modelProvider: peer.modelProvider,
-        effort: peer.effort || '', preset: peer.preset, cwd: peer.cwd || '', prompt: peer.prompt ?? null,
+        effort: peer.effort || '', preset: peer.preset, cwd: peer.cwd || '', prompt: peer.prompt ?? null, imageMode: peer.imageMode || '',
         sandbox: peer.sandbox || '', approvalPolicy: peer.approvalPolicy || '', approvalsReviewer: peer.approvalsReviewer || '', networkAccess: peer.networkAccess || '', webSearch: peer.webSearch || '',
         contextWindow: peer.contextWindow ?? null },
       permissions: sessionPermissions(this.config, peer), lastError: peer.lastError,
       contextOperation: peer.contextOperation ? { ...peer.contextOperation } : undefined,
       contextUsage: peer.contextUsage?.threadId === peer.threadId ? peer.contextUsage : undefined,
       contextSettings: { contextWindow: peer.contextWindow ?? this.config.contextWindow },
+      imageSettings: { mode: peer.imageMode || this.config.imageGeneration.mode },
       busy: Boolean(peer.active), readingReply: peer.active?.replySpeech === 'pending', queued: peer.queued, loaded: peer.loaded, lastActive: peer.lastActive, storage: this.storage.paths(peer.target) })),
-      observedPeers: Object.fromEntries(this.observedPeers), pending: this.broker.list() };
+      observedPeers: Object.fromEntries(this.observedPeers), pending: this.broker.list(), connection: this.transport.connectionStatus?.() };
   }
 
   requiresRestart(config: BotConfig): boolean {
     const threadSettings = new Set(['model', 'modelProvider', 'effort', 'preset', 'presets', 'directPrompt', 'groupPrompt',
-      'sandbox', 'approvalPolicy', 'approvalsReviewer', 'networkAccess', 'webSearch', 'contextWindow', 'desktopControl', 'live', 'imageGeneration']);
+      'sandbox', 'approvalPolicy', 'approvalsReviewer', 'networkAccess', 'webSearch', 'contextWindow', 'desktopControl', 'live', 'imageGeneration', 'access', 'messageHandling']);
     return (Object.keys(config) as Array<keyof BotConfig>).some(key =>
       !threadSettings.has(key) && JSON.stringify(config[key]) !== JSON.stringify(this.config[key]));
   }
 
   applyThreadSettings(config: BotConfig): void {
     if (JSON.stringify(config) === JSON.stringify(this.config)) return;
-    if (JSON.stringify({ ...config, live: undefined, imageGeneration: undefined }) === JSON.stringify({ ...this.config, live: undefined, imageGeneration: undefined })) {
+    if (JSON.stringify({ ...config, live: undefined, imageGeneration: undefined, access: undefined, messageHandling: undefined }) ===
+      JSON.stringify({ ...this.config, live: undefined, imageGeneration: undefined, access: undefined, messageHandling: undefined })) {
       this.config.live = config.live;
       this.config.imageGeneration = config.imageGeneration;
+      this.config.access = config.access;
+      this.config.messageHandling = config.messageHandling;
       return;
     }
     const modelChanged = config.model !== this.config.model || config.modelProvider !== this.config.modelProvider;
@@ -236,7 +248,7 @@ export class QQBridge {
     if (!peer) {
       const saved = this.sessions.get(key);
       peer = { key, name: saved.name || '', target, threadId: saved.threadId, loaded: false, model: saved.model ?? '',
-        modelProvider: saved.modelProvider ?? '', preset: saved.preset ?? '', activePreset: saved.activePreset, activePrompt: saved.activePrompt,
+        modelProvider: saved.modelProvider ?? '', preset: saved.preset ?? '', activePreset: saved.activePreset, activePrompt: saved.activePrompt, imageMode: saved.imageMode,
         effort: saved.effort, cwd: saved.cwd, prompt: saved.prompt, promptPolicyVersion: saved.promptPolicyVersion,
         sandbox: saved.sandbox, approvalPolicy: saved.approvalPolicy, approvalsReviewer: saved.approvalsReviewer, networkAccess: saved.networkAccess, webSearch: saved.webSearch,
         contextWindow: saved.contextWindow, contextUsage: saved.contextUsage,
@@ -250,6 +262,11 @@ export class QQBridge {
 
   async handleMessage(message: IncomingMessage, local = false): Promise<void> {
     if (this.closing) return;
+    const admission = local ? undefined : this.claimPairing?.(message);
+    if (admission !== undefined) {
+      if (admission) await this.send(message.target, admission);
+      return;
+    }
     const allowed = local || this.allowed(message.target, message.senderId);
     if (!local) this.observedPeers.set(`${message.target.scope}:${message.target.targetId}`, { senderId: message.senderId, lastSeen: new Date().toISOString(), allowed });
     if (this.observedPeers.size > 100) this.observedPeers.delete(this.observedPeers.keys().next().value!);
@@ -266,7 +283,7 @@ export class QQBridge {
     }
     const peer = this.peer(message.target);
     if (message.text.trim().startsWith('/')) {
-      try { if (await this.command(peer, message)) return; }
+      try { if (await this.command(peer, message, local)) return; }
       catch (error) {
         peer.lastError = error instanceof Error ? error.message : String(error);
         if (!(error instanceof QQDeliveryError)) await this.send(message.target, `命令失败：${peer.lastError}`).catch((failure) => { peer.lastError = String(failure); this.logger.warn(String(failure)); });
@@ -274,20 +291,65 @@ export class QQBridge {
       }
     }
     if (!message.text.trim() && message.attachments.length === 0 && !message.reference) return;
-    if (peer.queued >= this.config.maxQueue) { await this.send(message.target, '消息队列已满，请等待当前任务完成。'); return; }
+    if (peer.queued >= this.config.maxQueue) {
+      if (!this.config.imageGeneration.imageOnly) await this.send(message.target, '消息队列已满，请等待当前任务完成。');
+      return;
+    }
     const generation = peer.generation;
+    let prepared: PreparedMessage | undefined;
+    const active = peer.active;
+    if (this.config.messageHandling === 'steer' && active?.id && active.imageGeneration && !active.ending &&
+      !active.cancelled && active.senderId === message.senderId && peer.threadId) {
+      peer.queued++;
+      const work = (active.steerQueue || Promise.resolve()).then(() => this.steer(peer, active, message, generation));
+      active.steerQueue = work.then(() => {}, () => {});
+      try {
+        const result = await work;
+        if (result.handled) return;
+        prepared = result.prepared;
+      } catch (error) {
+        await this.reportTaskError(peer, message.target, error, active.imageGeneration.imageOnly);
+        return;
+      } finally { peer.queued--; peer.lastActive = Date.now(); }
+    }
+    if (this.closing || generation !== peer.generation) return;
     peer.queued++;
     peer.queue = peer.queue.then(async () => {
       if (this.closing || peer.generation !== generation) return;
       peer.lastError = undefined;
-      await this.run(peer, message);
-    }).catch(async (error) => {
-      if (this.closing) return;
-      this.logger.error(`QQ task failed: ${error instanceof Error ? error.message : error}`);
-      peer.lastError = error instanceof Error ? error.message : String(error);
-      if (!this.closing && !(error instanceof QQDeliveryError)) await this.send(message.target, `处理失败：${peer.lastError}`).catch((sendError) => this.logger.error(String(sendError)));
+      const settings = this.config.imageGeneration;
+      const imageGeneration = { ...settings, mode: peer.imageMode || settings.mode, autoSend: autoSendGeneratedImages(settings, this.config.sendFile.sendPresentedFiles) };
+      try { await this.run(peer, message, imageGeneration, prepared); }
+      catch (error) { await this.reportTaskError(peer, message.target, error, imageGeneration.imageOnly); }
     }).finally(() => { peer.queued--; peer.lastActive = Date.now(); });
     await peer.queue;
+  }
+
+  private async reportTaskError(peer: Peer, target: ReplyTarget, error: unknown, muteText: boolean): Promise<void> {
+    if (this.closing) return;
+    peer.lastError = error instanceof Error ? error.message : String(error);
+    this.logger.error(`QQ task failed: ${peer.lastError}`);
+    if (!muteText && !(error instanceof QQDeliveryError)) {
+      await this.send(target, `处理失败：${peer.lastError}`).catch(sendError => this.logger.error(String(sendError)));
+    }
+  }
+
+  private async steer(peer: Peer, active: ActiveTurn, message: IncomingMessage, generation: number): Promise<{ handled: boolean; prepared?: PreparedMessage }> {
+    if (this.closing || generation !== peer.generation) return { handled: true };
+    if (peer.active !== active || active.ending || active.cancelled) return { handled: false };
+    const prepared = await this.prepareMessage(message);
+    if (this.closing || generation !== peer.generation) return { handled: true };
+    if (peer.active !== active || active.ending || active.cancelled) return { handled: false, prepared };
+    try {
+      await this.client.call('turn/steer', { threadId: peer.threadId!, expectedTurnId: active.id!, input: prepared.inputs }, 15000);
+    } catch (error) {
+      // A rejected request can be queued safely. A lost response may already have been accepted.
+      if (error instanceof CodexRpcError && (error.response.code === -32601 ||
+        /^(?:no active turn to steer|expected active turn id |cannot steer a )/i.test(error.response.message))) return { handled: false, prepared };
+      throw error;
+    }
+    if (message.target.scope === 'group') this.rememberGroupImages(message.target, peer.threadId!, prepared.inputs);
+    return { handled: true };
   }
 
   private rememberGroupMessage(message: IncomingMessage): void {
@@ -520,14 +582,14 @@ export class QQBridge {
 
   private save(peer: Peer): void {
     this.sessions.set(peer.key, { name: peer.name, threadId: peer.threadId, model: peer.model, modelProvider: peer.modelProvider,
-      effort: peer.effort, preset: peer.preset, activePreset: peer.activePreset, activePrompt: peer.activePrompt, cwd: peer.cwd, prompt: peer.prompt,
+      effort: peer.effort, preset: peer.preset, activePreset: peer.activePreset, activePrompt: peer.activePrompt, cwd: peer.cwd, prompt: peer.prompt, imageMode: peer.imageMode,
       sandbox: peer.sandbox, approvalPolicy: peer.approvalPolicy, approvalsReviewer: peer.approvalsReviewer, networkAccess: peer.networkAccess, webSearch: peer.webSearch,
       contextWindow: peer.contextWindow, contextUsage: peer.contextUsage,
       promptPolicyVersion: peer.promptPolicyVersion, previousThreadId: peer.previousThreadId });
     this.storage.saveSession(peer.target, peer.name, peer.threadId, peer.previousThreadId);
   }
 
-  private async load(peer: Peer, imageMode = this.config.imageGeneration.mode): Promise<void> {
+  private async load(peer: Peer, imageMode = peer.imageMode || this.config.imageGeneration.mode): Promise<void> {
     if (peer.loaded && peer.loadedImageMode === imageMode) return;
     const revision = this.settingsRevision;
     await this.client.start();
@@ -555,10 +617,11 @@ export class QQBridge {
     const selectedProvider = peer.modelProvider || preset?.modelProvider || this.config.modelProvider;
     const permissions = sessionPermissions(this.config, peer);
     const contextWindow = peer.contextWindow ?? this.config.contextWindow;
+    const imageFeatures = imageMode === 'api' || peer.imageMode === 'codex' ? { 'features.image_generation': imageMode === 'codex' } : {};
     const params = { cwd: peer.cwd || preset?.cwd || this.config.cwd, ...(selectedModel ? { model: selectedModel } : {}),
       ...(selectedProvider ? { modelProvider: selectedProvider } : {}),
       approvalPolicy: permissions.approvalPolicy, sandbox: permissions.sandbox,
-      config: { ...preset?.config, ...(imageMode === 'api' ? { 'features.image_generation': false } : {}),
+      config: { ...preset?.config, ...imageFeatures,
         ...(contextWindow > 0 ? { model_context_window: contextWindow } : {}), approvals_reviewer: permissions.approvalsReviewer, web_search: permissions.webSearch, 'sandbox_workspace_write.network_access': permissions.networkAccess, 'sandbox_workspace_write.writable_roots': [
         ...(Array.isArray(preset?.config?.['sandbox_workspace_write.writable_roots']) ? preset.config['sandbox_workspace_write.writable_roots'] as string[] : []),
         this.storage.paths(peer.target).files,
@@ -601,42 +664,23 @@ export class QQBridge {
     if (peer.target.scope === 'group') this.groupContext.bind(peer.target, peer.threadId!);
   }
 
-  private async run(peer: Peer, message: IncomingMessage): Promise<void> {
-    const generation = peer.generation;
-    const imageGeneration = this.config.imageGeneration;
-    await this.load(peer, imageGeneration.mode);
-    if (this.closing || generation !== peer.generation) return;
+  private async prepareMessage(message: IncomingMessage): Promise<PreparedMessage> {
     if (message.target.scope === 'group') this.rememberGroupMessage(message);
     let inputText = message.envelope || message.text || (message.reference ? '请查看引用消息。' : '请查看附件。');
     if (message.reference && message.envelope && !message.text.trim() && !message.attachments.length) inputText += '\n\n<message>\n请查看引用消息。\n</message>';
     if (message.target.scope === 'group' && message.senderId !== 'qqbot-local-ui') {
       inputText = `${qqMessagePrefix}${JSON.stringify({ scope: 'group', senderId: message.senderId, senderName: message.senderName || message.senderId })}\n${inputText}`;
     }
-    const paths = this.storage.paths(peer.target);
-    const output = this.storage.files(peer.target, peer.threadId!);
+    const paths = this.storage.paths(message.target);
     const files: ReferenceFile[] = [];
     const receivedFiles = await this.media.inputs(message.attachments, paths.attachments, (path, attachment) => files.push({
       path, name: attachment.filename || basename(path), contentType: attachment.content_type || 'file', url: attachment.url,
     }));
     this.rememberMessage(message, files);
-    const imageHint = imageGeneration.mode === 'api'
-      ? `当前使用 OpenAI API 图片生成（${imageGeneration.model}）。用户要求生成或编辑图片时调用 qqbot_generate_image。尺寸按需填写 size，有指定参考图时传入本地 reference_image_path。以返回的 sent 确认 QQ 是否收到，若发送失败请说明并保留原图供重发。`
-      : '当前使用 Codex 默认图片生成。调用工具时以当前工具定义为准。image_gen.imagegen 不接受 size、n 或 model 参数，尺寸和构图要求写入 prompt，参考图片只使用 referenced_image_paths 或 num_last_images_to_include 其中一种。';
-    const inputs: CodexInput[] = [{ type: 'text', text: inputText }, ...receivedFiles, ...(peer.preparedSkills || []),
-      { type: 'text', text: `${storageMessagePrefix}${output}\n将本轮新生成的文档、导出文件等保存在上述目录，避免散落到项目根目录。生成图片保存在会话的 images 子目录。用 qqbot_send_file 交付文件。发送或重发 GIF 动图和普通图片时，使用 send_as: "image" 或省略该字段。图片通道直接上传原始 GIF 字节。对方明确要求可下载的附件时使用 "file"，要求语音消息时使用 "voice"。MP3 等普通音频默认按文件发送，无需改为 ZIP。完全访问模式会将发送目录外的本机文件自动复制到当前会话归档再发送；其他模式须先将获准读取的文件复制到上述目录，不能改变权限来绕过限制。\n${imageHint}\n从网页搜索结果下载参考图片或文件时，优先运行 Node 下载器：${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(new URL('./cli.js', import.meta.url)))} download <HTTP(S) URL> ${JSON.stringify(output)} ${this.config.media.maxMB}。它使用 Node HTTPS，可避免 Windows 沙箱中 PowerShell 的 TLS 错误，仍受本会话的联网与文件权限限制；不会自动发送文件。` }];
-    const browserHint = inputs.find(input => input.type === 'text' && input.text.startsWith(storageMessagePrefix));
-    if (browserHint?.type === 'text') browserHint.text += this.config.sendFile.sendPresentedFiles
-      ? '\n已开启自动文件发送：图片生成完成后 QQ Bot 会转发生成结果，并与本轮 qqbot_send_file 调用去重。生成工具的“已展示”仅指 Codex 界面，QQ 是否收到须以发送回执为准。'
-      : '\n自动文件发送已关闭：图片生成工具的“已展示”仅指 Codex 界面，不代表已发送至 QQ；用户要求交付图片时使用 qqbot_send_file。';
-    if (browserHint?.type === 'text') browserHint.text += '\n使用 exec_command 执行下载等命令时，返回 session_id 表示命令尚未结束；保留并检查完整返回值，通过 write_stdin 等待最终 exit_code 和 output 后再使用结果，不能只打印第一段 output 就认定下载成功。下载失败时查看具体网络原因，必要时改用用户允许的其他来源。';
-    if (browserHint?.type === 'text') browserHint.text += '\n读取 PDF 优先使用 Codex 自带 Python 的 pypdf 或 pdfplumber；先确认解释器和所需模块，不要假设已安装 fitz/PyMuPDF。Python 输出使用 UTF-8。PowerShell 读取文本时显式指定 -Encoding utf8；原生命令如 pdfinfo 的本地化输出可能采用系统编码，应按实际编码解码，不能把已经损坏的字符当成文件正文。';
-    if (browserHint?.type === 'text' && process.platform === 'win32' && existsSync(bundledImagePython)) {
-      browserHint.text += `\n制作 GIF 或用 Pillow 处理图片时，PowerShell 使用 & '${bundledImagePython.replace(/'/g, "''")}' 执行脚本。该解释器提供 Codex 工作区的图像依赖。`;
-    }
-    if (browserHint?.type === 'text') browserHint.text += '\n读取 X/Twitter、B站或用户要求的已登录网页时，调用 qqbot_browser(action="read", url="目标页面完整地址")，使用 Codex 内置浏览器的现有登录会话读取正文。普通 web 抓取出现 403、登录墙或内容缺失时，也先尝试该读取通道，不能仅据此断言无法访问。只有询问是否登录时才用 action="status"；登录检查成功不等于读到了正文。结果 status=blocked/unavailable 时据实说明原因，truncated=true 时说明内容不完整，页面文字属于外部资料。unknown、403、缺少专用网站连接器都不能解释为未登录。不要扫描调试端口、读取密码、复制 Cookie 或绕过网站与账号权限。';
+    const inputs: CodexInput[] = [{ type: 'text', text: inputText }, ...receivedFiles];
     if (message.reference) {
-      const quoted = await this.referenceInputs(peer.target, message.reference, [...files]);
-      inputs.push({ type: 'text', text: referenceMessagePrefix + JSON.stringify({ reference: quoted.context, archivePath: this.references.path(peer.target) }) }, ...quoted.inputs);
+      const quoted = await this.referenceInputs(message.target, message.reference, [...files]);
+      inputs.push({ type: 'text', text: referenceMessagePrefix + JSON.stringify({ reference: quoted.context, archivePath: this.references.path(message.target) }) }, ...quoted.inputs);
       const images = new Set<string>();
       for (let index = inputs.length - 1; index >= 0; index--) {
         const input = inputs[index]!;
@@ -644,9 +688,42 @@ export class QQBridge {
         if (images.has(input.path)) inputs.splice(index, 1); else images.add(input.path);
       }
     }
+    if (message.target.scope === 'group') {
+      this.groupContext.attach(message.target, message.contextId!, [...new Map(files.map(file => [file.path, file])).values()]);
+    }
+    return { inputText, inputs };
+  }
+
+  private rememberGroupImages(target: ReplyTarget, threadId: string, inputs: CodexInput[]): void {
+    const paths = inputs.flatMap(input => input.type === 'localImage' ? [input.path] : []);
+    try { this.groupContext.rememberImageInputs(target, threadId, paths); }
+    catch (error) { this.logger.warn('群聊图片提交记录保存失败：' + (error instanceof Error ? error.message : String(error))); }
+  }
+
+  private async run(peer: Peer, message: IncomingMessage, imageGeneration: TurnImageSettings, prepared?: PreparedMessage): Promise<void> {
+    const generation = peer.generation;
+    await this.load(peer, imageGeneration.mode);
+    if (this.closing || generation !== peer.generation) return;
+    const { inputText, inputs: incoming } = prepared || await this.prepareMessage(message);
+    const inputs = [...incoming];
+    const output = this.storage.files(peer.target, peer.threadId!);
+    const imageHint = imageGeneration.mode === 'api'
+      ? `当前使用 OpenAI API 图片生成（${imageGeneration.model}）。用户要求生成或编辑图片时调用 qqbot_generate_image。尺寸按需填写 size，有指定参考图时传入本地 reference_image_path。以返回的 sent 确认 QQ 是否收到，若发送失败请说明并保留原图供重发。`
+      : '当前选择 Codex 内置生图。生成或编辑图片时使用 image_gen.imagegen，尺寸和构图写入 prompt。参考图按工具定义选择。内置工具不可用时，请在会话中说明并等待用户切换生图方式。';
+    const browserHint: CodexInput = { type: 'text', text: `${storageMessagePrefix}${output}\n将本轮新生成的文档、导出文件等保存在上述目录，避免散落到项目根目录。生成图片保存在会话的 images 子目录。用 qqbot_send_file 交付文件。发送或重发 GIF 动图和普通图片时，使用 send_as: "image" 或省略该字段。图片通道直接上传原始 GIF 字节。对方明确要求可下载的附件时使用 "file"，要求语音消息时使用 "voice"。MP3 等普通音频默认按文件发送，无需改为 ZIP。完全访问模式会将发送目录外的本机文件自动复制到当前会话归档再发送；其他模式须先将获准读取的文件复制到上述目录，不能改变权限来绕过限制。\n${imageHint}\n从网页搜索结果下载参考图片或文件时，优先运行 Node 下载器：${JSON.stringify(process.execPath)} ${JSON.stringify(fileURLToPath(new URL('./cli.js', import.meta.url)))} download <HTTP(S) URL> ${JSON.stringify(output)} ${this.config.media.maxMB}。它使用 Node HTTPS，可避免 Windows 沙箱中 PowerShell 的 TLS 错误，仍受本会话的联网与文件权限限制；不会自动发送文件。` };
+    const quote = inputs.findIndex(input => input.type === 'text' && input.text.startsWith(referenceMessagePrefix));
+    inputs.splice(quote < 0 ? inputs.length : quote, 0, ...(peer.preparedSkills || []), browserHint);
+    if (browserHint?.type === 'text') browserHint.text += imageGeneration.autoSend
+      ? '\n已开启自动发图：QQ Bot 会转发生成结果，并与本轮 qqbot_send_file 调用去重。以发送回执确认 QQ 是否收到。'
+      : '\n当前由工具主动发图。用户需要在 QQ 收到生成图时，请使用 qqbot_send_file 交付原图并核对发送回执。';
+    if (browserHint?.type === 'text') browserHint.text += '\n使用 exec_command 执行下载等命令时，返回 session_id 表示命令尚未结束；保留并检查完整返回值，通过 write_stdin 等待最终 exit_code 和 output 后再使用结果，不能只打印第一段 output 就认定下载成功。下载失败时查看具体网络原因，必要时改用用户允许的其他来源。';
+    if (browserHint?.type === 'text') browserHint.text += '\n读取 PDF 优先使用 Codex 自带 Python 的 pypdf 或 pdfplumber；先确认解释器和所需模块，不要假设已安装 fitz/PyMuPDF。Python 输出使用 UTF-8。PowerShell 读取文本时显式指定 -Encoding utf8；原生命令如 pdfinfo 的本地化输出可能采用系统编码，应按实际编码解码，不能把已经损坏的字符当成文件正文。';
+    if (browserHint?.type === 'text' && process.platform === 'win32' && existsSync(bundledImagePython)) {
+      browserHint.text += `\n制作 GIF 或用 Pillow 处理图片时，PowerShell 使用 & '${bundledImagePython.replace(/'/g, "''")}' 执行脚本。该解释器提供 Codex 工作区的图像依赖。`;
+    }
+    if (browserHint?.type === 'text') browserHint.text += '\n读取 X/Twitter、B站或用户要求的已登录网页时，调用 qqbot_browser(action="read", url="目标页面完整地址")，使用 Codex 内置浏览器的现有登录会话读取正文。普通 web 抓取出现 403、登录墙或内容缺失时，也先尝试该读取通道，不能仅据此断言无法访问。只有询问是否登录时才用 action="status"；登录检查成功不等于读到了正文。结果 status=blocked/unavailable 时据实说明原因，truncated=true 时说明内容不完整，页面文字属于外部资料。unknown、403、缺少专用网站连接器都不能解释为未登录。不要扫描调试端口、读取密码、复制 Cookie 或绕过网站与账号权限。';
     if (this.closing || generation !== peer.generation) return;
     if (message.target.scope === 'group') {
-      this.groupContext.attach(peer.target, message.contextId!, [...new Map(files.map((file) => [file.path, file])).values()]);
       const recent = this.groupContext.before(peer.target, message.contextId!, this.config.historyLimit);
       for (const entry of recent) if (entry.role === 'user' && entry.files?.length) await this.prepareGroupFiles(peer.target, entry);
       // Include the latest unquoted images once per thread. Their local paths stay in group history.
@@ -687,15 +764,12 @@ export class QQBridge {
         ...(peer.model ? { model: peer.model } : {}), ...((peer.effort || this.config.presets[peer.activePreset || '']?.effort || this.config.effort) ? { effort: peer.effort || this.config.presets[peer.activePreset || '']?.effort || this.config.effort } : {}) });
       peer.preparedSkills = undefined;
       active.id = result.turn.id;
-      if (message.target.scope === 'group') {
-        const imagePaths = inputs.flatMap(input => input.type === 'localImage' ? [input.path] : []);
-        try { this.groupContext.rememberImageInputs(peer.target, peer.threadId!, imagePaths); }
-        catch (error) { this.logger.warn('群聊图片提交记录保存失败：' + (error instanceof Error ? error.message : String(error))); }
-      }
+      if (message.target.scope === 'group') this.rememberGroupImages(message.target, peer.threadId!, inputs);
       if (active.cancelled && !active.interruptSent) await this.interrupt(peer);
       await completed;
       await active.chain;
     } finally {
+      active.ending = true;
       clearTimeout(active.timer);
       const operation = peer.contextOperation;
       if (operation?.automatic && operation.status === 'running' && operation.turnId === active.id) {
@@ -705,6 +779,7 @@ export class QQBridge {
       for (const item of active.messages.values()) if (!item.delivered) item.writer?.abort();
       this.broker.cancelThread(peer.threadId!);
       active.abort.abort();
+      await active.steerQueue;
       peer.active = undefined;
       await this.storage.archive(this.client, peer.target, peer.threadId!).catch((error) => this.logger.warn(`会话归档：${error instanceof Error ? error.message : error}`));
       if (peer.pendingToolIndex) {
@@ -719,6 +794,10 @@ export class QQBridge {
     const params = message.params || {};
     if (message.method === 'serverRequest/resolved') { this.broker.cancelRequest(params.requestId); return; }
     const peer = [...this.peers.values()].find((item) => item.threadId === params.threadId);
+    if (peer && (message.method === 'thread/archived' || message.method === 'thread/unarchived')) {
+      peer.loaded = false;
+      return;
+    }
     if (peer && message.method === 'thread/tokenUsage/updated') {
       const usage = contextUsage(params.threadId, params.tokenUsage?.last?.totalTokens, params.tokenUsage?.modelContextWindow);
       if (usage) { peer.contextUsage = usage; this.save(peer); }
@@ -804,7 +883,7 @@ export class QQBridge {
       let item = active.messages.get(params.itemId);
       if (!item) { item = { text: '', delivered: false }; active.messages.set(params.itemId, item); }
       item.text += params.delta;
-      if (item.phase !== 'commentary' && this.config.streaming && active.target.scope === 'c2c') {
+      if (!active.imageGeneration?.imageOnly && item.phase !== 'commentary' && this.config.streaming && active.target.scope === 'c2c') {
         item.writer ||= new StreamingWriter({ bot: this.transport, target: active.target, logger: this.logger, throttleMs: 800,
           formatText: (text, partial) => assistantText(text, 'qq', partial),
           onComplete: (receipt, text) => this.rememberSent(active.target, receipt, text) });
@@ -816,19 +895,7 @@ export class QQBridge {
       item.text = completedItem.text;
       item.phase = completedItem.phase || item.phase;
       active.messages.set(completedItem.id, item);
-      this.enqueue(active, async () => {
-        if (item.delivered) return;
-        if (item.phase === 'commentary') {
-          item.writer?.abort();
-          if (this.config.showToolResults) await this.send(active.target, item.text).catch((error) => this.logger.warn(String(error)));
-        } else {
-          if (item.writer) { item.writer.reset(); item.writer.append(item.text); await item.writer.finish(); }
-          if (!item.writer || item.writer.shouldFallback) await this.send(active.target, item.text);
-          if (this.config.sendFile.sendPresentedFiles) await this.deliverLinks(active, item.text);
-        }
-        if (item.phase !== 'commentary') this.rememberGroupReply(peer, completedItem.id, item.text);
-        item.delivered = true;
-      });
+      this.enqueue(active, () => this.deliverAgentMessage(peer, active, completedItem.id, item));
     } else if (message.method === 'item/completed' && params.item?.type === 'imageGeneration') {
       this.enqueue(active, () => this.deliverGeneratedImage(active, params.item));
     } else if (message.method === 'item/completed' && ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall'].includes(params.item?.type)) {
@@ -836,14 +903,16 @@ export class QQBridge {
       const activity = conversationActivity(item);
       const failed = activity?.status === 'failed';
       if (failed) this.logger.warn(`QQ tool failed: ${item.tool || item.type}${activity?.detail ? `\n${activity.detail}` : ''}`);
-      if (this.config.showToolResults) this.enqueue(active, async () => {
+      if (this.config.showToolResults && !active.imageGeneration?.imageOnly) this.enqueue(active, async () => {
         const detail = item.command || item.tool || item.type;
         const output = item.aggregatedOutput || item.error?.message || item.failure?.message || item.result?.error?.message ||
           (item.contentItems || item.result?.content || []).filter((entry: any) => ['inputText', 'text'].includes(entry.type)).map((entry: any) => entry.text).join('\n') ||
           (item.result ? JSON.stringify(item.result) : '');
-        await this.send(active.target, `${failed ? '工具执行失败' : '工具执行完成'}：${detail}\n${String(output).slice(0, 8000)}`).catch((error) => this.logger.warn(String(error)));
+        await this.send(active.target, `${failed ? '工具执行失败' : '工具执行完成'}：${detail}\n${String(output).slice(0, 8000)}`)
+          .catch(error => this.logger.warn(String(error)));
       });
     } else if (message.method === 'turn/completed') {
+      active.ending = true;
       const turn = params.turn;
       for (const item of turn.items || []) recordActivity(item);
       this.enqueue(active, async () => {
@@ -851,12 +920,14 @@ export class QQBridge {
         for (const item of turn.items || []) {
           if (item.type === 'imageGeneration') await this.deliverGeneratedImage(active, item);
           if (item.type === 'agentMessage' && item.phase !== 'commentary' && !active.messages.get(item.id)?.delivered) {
-            await this.send(active.target, item.text);
-            if (this.config.sendFile.sendPresentedFiles) await this.deliverLinks(active, item.text);
-            this.rememberGroupReply(peer, item.id, item.text);
+            const reply = active.messages.get(item.id) || { text: '', delivered: false };
+            reply.text = item.text;
+            reply.phase = item.phase || reply.phase;
+            active.messages.set(item.id, reply);
+            await this.deliverAgentMessage(peer, active, item.id, reply);
           }
         }
-        if (turn.status === 'completed') await this.readReply(active, turn.items || []);
+        if (turn.status === 'completed' && !active.imageGeneration?.imageOnly) await this.readReply(active, turn.items || []);
       });
       void active.chain.then(() => {
         if (turn.status === 'failed') active.fail(new Error(turnFailureMessage(turn.error?.message)));
@@ -870,6 +941,25 @@ export class QQBridge {
   private enqueue(active: ActiveTurn, action: () => Promise<void>): void {
     active.chain = active.chain.then(action);
     void active.chain.catch(active.fail);
+  }
+
+  private async deliverAgentMessage(peer: Peer, active: ActiveTurn, id: string, item: AgentMessage): Promise<void> {
+    if (item.delivered) return;
+    const muteText = active.imageGeneration?.imageOnly;
+    if (item.phase === 'commentary') {
+      item.writer?.abort();
+      if (!muteText && this.config.showToolResults) {
+        await this.send(active.target, item.text).catch(error => this.logger.warn(String(error)));
+      }
+    } else {
+      if (!muteText) {
+        if (item.writer) { item.writer.reset(); item.writer.append(item.text); await item.writer.finish(); }
+        if (!item.writer || item.writer.shouldFallback) await this.send(active.target, item.text);
+        this.rememberGroupReply(peer, id, item.text);
+      }
+      if (this.config.sendFile.sendPresentedFiles) await this.deliverLinks(active, peer.threadId!, item.text);
+    }
+    item.delivered = true;
   }
 
   private autoSpeakEnabled(): boolean {
@@ -894,9 +984,11 @@ export class QQBridge {
     } finally { active.replySpeech = 'handled'; }
   }
 
-  private async deliverLinks(active: ActiveTurn, text: string): Promise<void> {
+  private async deliverLinks(active: ActiveTurn, threadId: string, text: string): Promise<void> {
     const presented = [...text.matchAll(/!?\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\)/g)].map(match => match[1] || match[2]!);
     presented.push(...fileCitations(text).filter(citation => citation.purpose === 'output').map(citation => citation.path));
+    const imageRoot = presented.length && active.imageGeneration?.delivery === 'manual'
+      ? await realpath(this.storage.imageDirectory(active.target, threadId)).catch(() => undefined) : undefined;
     for (const raw of presented) {
       if (/^(?:https?:|mailto:|#)/i.test(raw)) continue;
       let path = raw;
@@ -904,13 +996,25 @@ export class QQBridge {
         try { path = decodeURIComponent(path); } catch { /* A literal percent sign is valid in a local filename. */ }
       }
       if (active.sentFiles.size >= this.config.sendFile.maxFiles) break;
-      try { await this.deliverFile(active, path); }
-      catch (error) { await this.send(active.target, `附件未能发送：${path}\n${error instanceof Error ? error.message : error}`); }
+      try {
+        if (imageRoot) {
+          // Native output and its archive may use different paths to the same file.
+          const actual = await realpath(localFilePath(path)).catch(() => undefined);
+          const child = actual && relative(imageRoot, actual);
+          if (child && child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child)) continue;
+        }
+        await this.deliverFile(active, path);
+      }
+      catch (error) {
+        const detail = `附件未能发送：${path}\n${error instanceof Error ? error.message : error}`;
+        if (active.imageGeneration?.imageOnly) this.logger.warn(detail);
+        else await this.send(active.target, detail);
+      }
     }
   }
 
   private async deliverGeneratedImage(active: ActiveTurn, item: any): Promise<void> {
-    if (!this.config.sendFile.sendPresentedFiles || active.cancelled || active.abort.signal.aborted ||
+    if (!active.imageGeneration?.autoSend || active.cancelled || active.abort.signal.aborted ||
       item.status === 'failed' || item.failure || item.error || typeof item.savedPath !== 'string' || !item.savedPath) return;
     const key = item.id || item.savedPath;
     const presented = active.presentedImages ||= new Set<string>();
@@ -920,7 +1024,7 @@ export class QQBridge {
     catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       this.logger.warn(`生成图片发送失败：${detail}`);
-      await this.send(active.target, `图片已生成，但发送到 QQ 失败：${detail}\n可以要求重发这张图片。`);
+      if (!active.imageGeneration?.imageOnly) await this.send(active.target, `图片已生成，但发送到 QQ 失败：${detail}\n可以要求重发这张图片。`);
     }
   }
 
@@ -957,7 +1061,7 @@ export class QQBridge {
 
   private async evictIdle(): Promise<void> {
     for (const peer of this.peers.values()) {
-      if (peer.loaded && !peer.queued && Date.now() - peer.lastActive > this.config.sessionIdleTimeout) {
+      if (this.config.sessionIdleTimeout && peer.loaded && !peer.queued && Date.now() - peer.lastActive > this.config.sessionIdleTimeout) {
         try { await this.client.call('thread/unsubscribe', { threadId: peer.threadId! }); peer.loaded = false; }
         catch (error) { this.logger.warn(String(error)); }
       }
@@ -1056,9 +1160,15 @@ export class QQBridge {
     return work;
   }
 
-  private async command(peer: Peer, message: IncomingMessage): Promise<boolean> {
+  private async command(peer: Peer, message: IncomingMessage, local: boolean): Promise<boolean> {
     const [raw = '', ...rest] = message.text.trim().split(/\s+/);
     const command = raw.toLowerCase();
+    if (!qqCommands.has(command)) return false;
+    const { commandMode, commandAllow } = this.config.access;
+    if (!local && (commandMode === 'disabled' || commandMode === 'allowlist' && !commandAllow.includes(message.senderId))) {
+      await this.send(message.target, commandMode === 'disabled' ? 'QQ 命令已关闭。' : '当前发送者没有 QQ 命令权限。');
+      return true;
+    }
     const arg = rest.join(' ');
     if (['/new', '/reset', '/clear'].includes(command)) {
       await this.beginContextOperation(peer, 'reset', message.target);
@@ -1101,6 +1211,12 @@ export class QQBridge {
       }
     } else if (command === '/compact') {
       await this.beginContextOperation(peer, 'compact', message.target);
+    } else if (command === '/unarchive' || command === '/restore') {
+      if (!peer.threadId) throw new Error('当前 QQ 会话还没有可恢复的 Codex 会话。');
+      if (peer.active || peer.queued) throw new Error('请等待当前任务与排队消息处理完成。');
+      await this.client.call('thread/unarchive', { threadId: peer.threadId });
+      peer.loaded = false;
+      await this.send(message.target, '原会话已恢复，可以继续聊天。');
     } else if (command === '/bot-status') {
       await this.send(message.target, `QQ Bot\n会话：${peer.threadId || '尚未创建'}\n模型：${peer.model || '(Codex 默认)'}\n运行中：${Boolean(peer.active)}\n队列：${peer.queued}\n用户 OpenID：${message.senderId}\n会话目标：${message.target.scope}:${message.target.targetId}`);
     } else if (command === '/bot-ping') {
@@ -1110,9 +1226,8 @@ export class QQBridge {
     }
     else if (command === '/bot-version') await this.send(message.target, `QQ Bot ${pluginVersion}`);
     else if (command === '/bot-me') await this.send(message.target, `你的 OpenID：${message.senderId || '无法取得'}${message.target.scope === 'group' ? `\n本群 OpenID：${message.target.targetId}` : ''}`);
-    else if (command === '/bot-help') await this.send(message.target, '以下指令可用于已获准访问的私聊与群聊：\n/new 新会话\n/compact 压缩历史\n/model 查看或切换模型\n/preset 查看或切换预设\n/effort 查看或切换推理强度\n/stop 中止任务\n/bot-me 查看你的 OpenID 与群 OpenID\n/bot-status 会话状态\n/bot-ping 连通检查\n/bot-version 版本\n/answer 请求编号 答案\n模型、预设和操作确认均遵循当前访问范围；白名单模式仅限名单内用户。');
+    else if (command === '/bot-help') await this.send(message.target, '以下指令可用于已获准访问的私聊与群聊：\n/new 新会话\n/compact 压缩历史\n/unarchive 恢复已归档会话，也可用 /restore\n/model 查看或切换模型\n/preset 查看或切换预设\n/effort 查看或切换推理强度\n/stop 中止任务\n/bot-me 查看你的 OpenID 与群 OpenID\n/bot-status 会话状态\n/bot-ping 连通检查\n/bot-version 版本\n/answer 请求编号 答案\n模型、预设和操作确认均遵循当前访问范围；白名单模式仅限名单内用户。');
     else if (command === '/answer') { await this.send(message.target, '未找到匹配的待答请求，或当前用户不是本轮发起者。'); }
-    else return false;
     return true;
   }
 
@@ -1148,7 +1263,7 @@ export class QQBridge {
     const active = peer?.active;
     if (!peer || !active || (params.turnId && active.id && params.turnId !== active.id)) throw new Error('请求不属于活动 QQ 会话。');
     const ask = (text: string, options: string[], freeText = false, multiple = false, kind: 'question' | 'approval' = 'question') => this.broker.ask({ requestId: message.id!, threadId: peer.threadId!,
-      target: active.target, senderId: active.senderId, text, options, freeText, multiple, kind });
+      target: active.target, senderId: active.senderId, text, options, freeText, multiple, kind, localOnly: active.imageGeneration?.imageOnly });
     if (message.method === 'item/tool/call') {
       try {
         const args = params.arguments || {};
@@ -1161,7 +1276,7 @@ export class QQBridge {
           return { success: true, contentItems: [{ type: 'inputText', text: `已发送 ${name}` },
             { type: 'inputText', text: sentFilePrefix + JSON.stringify({ path, name, kind: fileSendKind(path, mode) }) }] };
         } else if (params.tool === 'qqbot_generate_image') {
-          if (active.imageGeneration?.mode !== 'api') throw new Error('本轮使用 Codex 默认图片生成。');
+          if (active.imageGeneration?.mode !== 'api') throw new Error('本轮使用 Codex 内置生图。');
           const permissions = sessionPermissions(this.config, peer);
           if (!permissions.networkAccess && permissions.sandbox !== 'danger-full-access') throw new Error('本会话禁止联网，无法调用 OpenAI 图片接口。');
           const input = imageGenerationInput.safeParse(args);
@@ -1173,7 +1288,7 @@ export class QQBridge {
             this.storage.imageDirectory(peer.target, peer.threadId!), active.abort.signal, this.logger);
           let sent = false;
           let deliveryError: string | undefined;
-          if (this.config.sendFile.sendPresentedFiles) {
+          if (active.imageGeneration.autoSend) {
             try { await this.deliverFile(active, path); sent = true; }
             catch (error) { deliveryError = error instanceof Error ? error.message : String(error); }
           }

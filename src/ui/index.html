@@ -36,7 +36,21 @@
 <div class="detail-topline"><button id="backToList" class="back-button">‹ 返回列表</button><span id="connectionStatus" class="connection-status">读取状态</span><div id="sessionTopbar" class="session-topbar" hidden></div><div class="row connection-actions"><button id="start">启动</button><button id="stop">停止</button></div></div>
 <p id="error" role="alert"></p><p id="feedback" role="status"></p>
 <section class="tab" id="tab-connection" hidden><h2>连接 QQ 与 Codex</h2><p>绑定机器人，选择本机工作目录，然后从 QQ 发起任务。</p><div class="section"><div class="connection-grid"><div><h3>QQ Bot</h3><p id="bindingStatus">读取绑定状态</p><div class="row"><button class="primary" id="bind">手机 QQ 扫码</button><button id="cancelBind">取消扫码</button><button class="danger" id="unbind">解绑</button></div><p><a id="qrLink" target="_blank" rel="noreferrer"></a></p><p id="qrStatus" class="notice" role="status" hidden></p><details><summary>使用 AppID / AppSecret 手动绑定</summary><form id="credentials"><label class="field"><span>AppID</span><input name="appId" required autocomplete="off"></label><label class="field"><span>AppSecret</span><input name="appSecret" required type="password" autocomplete="new-password"></label><button type="submit">保存凭据并连接</button></form></details></div><img id="qr" alt="使用手机 QQ 扫码绑定 QQ Bot"></div><div class="notice">凭据保存在本机，页面不会回显 AppSecret。首次连接后，消息来源会显示在「访问范围」中。</div></div><div class="section"><h3>本机 Codex</h3><p id="accountStatus">正在读取登录状态</p><div class="row"><button id="login">登录 Codex</button><button id="refreshAccount">刷新状态</button><a id="loginLink" target="_blank" rel="noreferrer">继续 Codex 登录</a></div></div><div class="section"><h3>工作位置</h3><div id="connectionFields" class="fields"></div></div></section>
-<section class="tab" id="tab-access" hidden><h2>访问范围</h2><p>允许哪些用户和群使用本机 Codex。</p><div id="accessFields" class="fields"></div><div class="notice">群聊任务的发起者也需要被允许。群聊默认只响应 @机器人的消息。</div><div class="section"><h3>最近消息来源</h3><p>向机器人发送消息后，可以在这里添加用户或群。</p><div id="peers"></div></div></section>
+<section class="tab" id="tab-access" hidden>
+  <h2>访问范围</h2><p>允许哪些用户和群使用本机 Codex。</p>
+  <div id="accessFields" class="fields"></div>
+  <div class="notice">群聊任务的发起者也需要被允许。群聊默认只响应 @机器人的消息。</div>
+  <div class="section">
+    <h3>配对码</h3>
+    <p>把配对码发给对应 QQ 会话中的机器人即可加入名单，有效期 10 分钟。</p>
+    <div class="row">
+      <label class="field"><span>配对用途</span><select id="pairingScope"><option value="c2c">私聊名单</option><option value="group">群聊名单</option><option value="command">斜杠命令名单</option></select></label>
+      <button id="issuePairing">生成配对码</button>
+    </div>
+    <label id="pairingResult" class="field" hidden><span>QQ 配对码</span><input id="pairingCode" class="mono" type="text" readonly autocomplete="off"></label>
+  </div>
+  <div class="section"><h3>最近消息来源</h3><p>向机器人发送消息后，可以在这里添加用户或群。</p><div id="peers"></div></div>
+</section>
 <section class="tab" id="tab-models" hidden><h2>模型与预设</h2><p>留空使用 Codex 的默认设置。预设用于组合模型、提示词、技能和会话配置。</p><div id="modelFields" class="fields"></div><button id="refreshModels">刷新可用模型与技能</button><p id="catalogInfo" role="status"></p><datalist id="models"></datalist><datalist id="providers"></datalist><div class="section"><div class="card-head"><h3>会话预设</h3><button id="addPreset">添加预设</button></div><div class="row"><input id="newPresetId" aria-label="新预设 ID" placeholder="新预设 ID，例如 coding" style="max-width:260px"></div><div id="presets"></div><p class="notice">切换预设后，新会话生效。在 QQ 中使用 /preset 查看并切换，再发送 /new。</p></div></section>
 <section class="tab" id="tab-prompts" hidden><h2>回复与提示词</h2><p>设置 QQ Bot 的默认回复方式与提示词。可在「会话」中为每个私聊或群聊单独设置角色与额外提示词。</p><div class="notice">QQ Bot 不自动注入 Codex 的全局个性化指令、AGENTS 指令或记忆。</div><div id="promptFields" class="fields"></div></section>
 <section class="tab" id="tab-media" hidden>
@@ -46,10 +60,11 @@
     <h3>图片生成</h3>
     <div id="imageModeFields" class="fields"></div>
     <p id="imageModeHelp" class="notice" role="status"></p>
-    <div id="imageApiOptions" hidden>
+    <details id="imageApiOptions">
+      <summary>OpenAI 图片 API 配置</summary>
       <div id="imageApiFields" class="fields"></div>
       <p id="imageKeyStatus" class="notice" role="status"></p>
-    </div>
+    </details>
   </div>
   <div class="section"><h3>附件、图片理解与交付</h3><div id="mediaFields" class="fields"></div></div>
 </section>
