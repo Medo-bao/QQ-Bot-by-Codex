@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1 - 2026-12-15
+
+- Start a Codex conversation in a local project and submit its first task. New tasks and follow-ups use a dedicated QQ Bot source, so the desktop app no longer attributes them to the chat that opened the plugin.
+- Redesign conversations and settings for wide and narrow windows. Search chats, switch models, open files, complete slash commands and resume interrupted work. Drafts and scroll positions survive chat switches.
+- Send interim updates as they arrive, with optional progress and queue notices. Keep captions muted for image-only replies and retain instructions when delivering files with previews.
+- Reduce repeated media uploads by default with ChatGPT sign-in over HTTP. Keep current attachments, text and originals. Improve connection recovery, diagnostics and settings refresh.
+
 ## 0.1.0 - 2026-12-11
 
 - Port changes from Tencent `dsh-qqbot` 0.5.6 and upgrade the QQ SDK to 1.1.0. Connection settings show gateway state, heartbeat latency, and reconnect details.

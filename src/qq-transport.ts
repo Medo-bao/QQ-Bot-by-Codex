@@ -1,7 +1,7 @@
 import { ApiError, MediaFileType, QQBot, contentSanitizer, errorHandler, mentionGate, messageFilter, rateLimiter, typingIndicator } from '@tencent-connect/qqbot-nodejs';
 import type { InlineKeyboard, InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import { COMPLETE_UPLOAD_RETRY_POLICY, UPLOAD_RETRY_POLICY } from '@tencent-connect/qqbot-nodejs/protocol';
-import { cacheEventId, cacheMsgId } from './transport/msgid-cache.ts';
+import { cacheEventId, cacheMsgId, getCachedReplyIds } from './transport/msgid-cache.ts';
 import { resolveReplyTarget, sendResolvedMarkdown } from './transport/reply-target.ts';
 import { ReplyLimiter } from './transport/reply-limiter.ts';
 import { replyPolicy } from './transport/reply-policy.ts';
@@ -38,6 +38,8 @@ export interface QQConnectionStatus {
   heartbeatMs?: number;
   reconnectAttempts: number;
   reason?: string;
+  disconnectedAt?: number;
+  lastRecovery?: { at: number; durationMs: number; attempts: number };
 }
 
 export interface ChatTransport extends QQBotSender {
@@ -46,6 +48,8 @@ export interface ChatTransport extends QQBotSender {
   sendFile(target: ReplyTarget, path: string, fileName: string, sendAs?: FileSendMode): Promise<unknown>;
   groupMembers?(groupId: string, cursor?: string): Promise<Omit<GroupMemberPage, 'source'>>;
   connectionStatus?(): QQConnectionStatus;
+  canSendInterimReply?(target: ReplyTarget, parts: number): boolean;
+  sendTaskNotice?(target: ReplyTarget, text: string): Promise<void>;
 }
 
 const mediaFileTypes = {
@@ -74,6 +78,8 @@ export class QQTransport implements ChatTransport {
   private reconnectAttempts = 0;
   private reconnectReason?: string;
   private retryErrorAt = 0;
+  private disconnectedAt?: number;
+  private lastRecovery?: QQConnectionStatus['lastRecovery'];
   private staleHeartbeatAt?: number;
   onDisconnected?: (reason: string, willReconnect: boolean) => void;
   onConnected?: () => void;
@@ -111,7 +117,15 @@ export class QQTransport implements ChatTransport {
     this.bot.use(typingIndicator());
     this.bot.on('connection', (state, previous) => {
       if (previous === 'connected') this.staleHeartbeatAt = this.bot.lastHeartbeatAt;
-      if (state === 'connected') { this.reconnectAttempts = 0; this.reconnectReason = undefined; this.retryErrorAt = 0; }
+      if (state === 'connected') {
+        if (this.disconnectedAt) {
+          const at = Date.now();
+          this.lastRecovery = { at, durationMs: at - this.disconnectedAt, attempts: this.reconnectAttempts };
+          logger.info('QQ 网关已恢复，中断 ' + this.lastRecovery.durationMs + ' ms，重连 ' + this.reconnectAttempts + ' 次');
+          this.disconnectedAt = undefined;
+        }
+        this.reconnectAttempts = 0; this.reconnectReason = undefined; this.retryErrorAt = 0;
+      }
     });
     this.bot.on('error', (error) => {
       const reason = error instanceof Error ? error.message : String(error);
@@ -129,6 +143,7 @@ export class QQTransport implements ChatTransport {
     this.bot.on('resumed', () => { if (!this.stopping) this.onConnected?.(); });
     this.bot.on('disconnected', (event) => {
       if (!this.stopping) {
+        this.disconnectedAt ??= Date.now();
         if (Date.now() - this.retryErrorAt > 2000) {
           this.reconnectAttempts++;
           this.reconnectReason = event.reason?.slice(0, 200) || `连接已断开（${event.code}）`;
@@ -146,7 +161,8 @@ export class QQTransport implements ChatTransport {
     const heartbeatAt = this.bot.lastHeartbeatAt;
     const heartbeatMs = state === 'connected' && heartbeatAt !== undefined && heartbeatAt !== this.staleHeartbeatAt && this.bot.ping >= 0
       ? this.bot.ping : undefined;
-    return { state, heartbeatMs, reconnectAttempts: this.reconnectAttempts, reason: this.reconnectReason };
+    return { state, heartbeatMs, reconnectAttempts: this.reconnectAttempts, reason: this.reconnectReason,
+      disconnectedAt: this.disconnectedAt, lastRecovery: this.lastRecovery };
   }
 
   connect(onMessage: (message: IncomingMessage) => Promise<void>, onInteraction: (event: IncomingInteraction) => boolean): Promise<void> {
@@ -200,6 +216,27 @@ export class QQTransport implements ChatTransport {
         if (!this.stopping) this.onDisconnected?.(error.message, false);
       });
     });
+  }
+
+  canSendInterimReply(target: ReplyTarget, parts: number): boolean {
+    if (this.stopping || this.bot.connectionState !== 'connected') return false;
+    // Reserve a passive reply for the answer. After the window expires, normal QQ delivery still applies.
+    const candidates = getCachedReplyIds(target.scope, target.targetId)
+      .filter(entry => !target.replyUserId || entry.senderId === target.replyUserId);
+    if (!candidates.length) return true;
+    const limiter = this.limiters[target.scope];
+    return candidates.reduce((n, entry) => n + limiter.checkLimit(entry.id).remaining, 0) > parts;
+  }
+
+  async sendTaskNotice(target: ReplyTarget, text: string): Promise<void> {
+    // A progress notice must never fall back to proactive messaging or use another person's quota.
+    if (this.stopping || this.bot.connectionState !== 'connected' || !target.msgId) return;
+    const limiter = this.limiters[target.scope];
+    const valid = getCachedReplyIds(target.scope, target.targetId).some(entry =>
+      entry.kind === 'msg' && entry.id === target.msgId && (!target.replyUserId || entry.senderId === target.replyUserId));
+    if (!valid || limiter.checkLimit(target.msgId).remaining <= 1) return;
+    limiter.record(target.msgId);
+    await sendResolvedMarkdown(this.bot, target, text);
   }
 
   sendMarkdown(target: ReplyTarget, text: string, opts?: { keyboard?: InlineKeyboard }): Promise<unknown> {

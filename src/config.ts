@@ -29,6 +29,7 @@ export const configSchema = z.object({
   codexCommand: z.string().default('codex'),
   codexArgs: z.array(z.string()).default([]),
   responsesTransport: z.enum(['http', 'auto']).default('http'),
+  reduceHistoryMedia: z.boolean().default(true),
   model: z.string().default(''),
   modelProvider: z.string().default(''),
   preset: z.string().default(''),
@@ -42,7 +43,10 @@ export const configSchema = z.object({
   requireMention: z.boolean().default(true),
   replyToEveryone: z.boolean().default(false),
   streaming: z.boolean().default(true),
+  sendInterimReplies: z.boolean().default(true),
   messageHandling: z.enum(['queue', 'steer']).default('queue'),
+  mergeQueuedText: z.boolean().default(true),
+  taskFeedback: z.boolean().default(true),
   textChunkLimit: z.number().int().min(100).max(4500).default(4500),
   sessionIdleTimeout: z.union([z.literal(0), z.number().int().min(1000)]).default(1800000),
   processingTimeoutMs: z.number().int().min(1000).default(1800000),
@@ -175,8 +179,8 @@ export class ConfigStore {
     return this.read();
   }
 
-  publicConfig(): PublicBotConfig {
-    const { appSecret, live, ...config } = this.read();
+  publicConfig(current = this.read()): PublicBotConfig {
+    const { appSecret, live, ...config } = current;
     const { dashscope, minimax, mimo, sovits, ...openai } = live;
     return { ...config, credentialsConfigured: Boolean(config.appId && appSecret),
       imageGeneration: { ...config.imageGeneration, models: imageGenerationModels,

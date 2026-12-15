@@ -4,9 +4,13 @@ import { resolve } from 'node:path';
 const output = resolve('release/codex-qqbot');
 await mkdir(output, { recursive: true });
 for (const path of ['plugin.json', 'mcp.json']) await rm(resolve(output, path), { force: true });
-for (const path of ['.codex-plugin', '.mcp.json', 'skills', 'assets', 'LICENSE', 'README.md', 'README_EN.md', 'CHANGELOG.md', 'CHANGELOG_EN.md']) {
+for (const path of ['.codex-plugin', 'skills', 'assets', 'LICENSE', 'README.md', 'README_EN.md', 'CHANGELOG.md', 'CHANGELOG_EN.md']) {
   await cp(resolve(path), resolve(output, path), { recursive: true, force: true });
 }
+// Use the working runtime for the Windows local marketplace. A PATH shim can exit before the MCP handshake.
+const mcp = JSON.parse(await readFile('.mcp.json', 'utf8'));
+if (process.platform === 'win32') mcp.mcpServers.qqbot.command = process.execPath;
+await writeFile(resolve(output, '.mcp.json'), JSON.stringify(mcp, null, 2) + '\n');
 await mkdir(resolve(output, 'docs'), { recursive: true });
 await cp(resolve('docs/UPSTREAM_PORTS.md'), resolve(output, 'docs/UPSTREAM_PORTS.md'));
 await mkdir(resolve(output, 'dist'), { recursive: true });

@@ -19,7 +19,7 @@ export interface ConversationMessage {
 export interface ConversationFile { path: string; name: string; image: boolean; aliases?: string[]; }
 export interface ConversationActivity { id: string; turnId?: string; kind: string; label: string; detail: string; status: string; order?: number; }
 
-export function conversationActivity(item: any): ConversationActivity | undefined {
+export function conversationActivity(item: any, interrupted = false): ConversationActivity | undefined {
   const status = ['inProgress', 'in_progress', 'running'].includes(item.status) ? 'running'
     : item.status === 'interrupted' ? 'interrupted' : 'completed';
   if (item.type === 'reasoning') {
@@ -41,8 +41,11 @@ export function conversationActivity(item: any): ConversationActivity | undefine
     item.aggregatedOutput, item.changes?.map((change: any) => change.path).join('\n'),
     item.arguments?.file_path, item.savedPath, item.action?.query, output].filter(Boolean).join('\n');
   const detail = failed && text.length > 4000 ? `${text.slice(0, 1500)}\n…中间内容已省略…\n${text.slice(-2400)}` : text.slice(0, 4000);
+  // Stopping a turn while waiting for the user leaves an empty, unsuccessful dynamic call.
+  const cancelledQuestion = interrupted && item.type === 'dynamicToolCall' && item.tool === 'qqbot_ask_question' &&
+    !detail && !item.error && !item.failure && !item.result?.isError && (failed || status === 'running');
   return { id: item.id, kind: description[0], label: description[1], detail,
-    status: failed ? 'failed' : status };
+    status: cancelledQuestion ? 'interrupted' : failed ? 'failed' : status };
 }
 
 export function displayMessageText(text: string): string {
@@ -98,8 +101,8 @@ export function userMessage(id: string, content: any[]): ConversationMessage {
     files: images.filter((item) => item.path).map((item) => ({ path: item.path, name: basename(item.path), image: true })) };
 }
 
-export async function readConversation(client: CodexClient, threadId: string, cursor?: string) {
-  const page = await client.call('thread/turns/list', { threadId, limit: 30, sortDirection: 'desc', itemsView: 'full', ...(cursor ? { cursor } : {}) });
+export async function readConversation(client: CodexClient, threadId: string, cursor?: string, limit = 30) {
+  const page = await client.call('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'full', ...(cursor ? { cursor } : {}) });
   const messages: ConversationMessage[] = [];
   const activities: ConversationActivity[] = [];
   for (const turn of [...page.data].reverse()) {
@@ -108,7 +111,8 @@ export async function readConversation(client: CodexClient, threadId: string, cu
       if (item.type === 'userMessage') { sender = userMessage(item.id, item.content || []); messages.push({ ...sender, turnId: turn.id, order }); }
       else if (item.type === 'agentMessage' && item.text) messages.push({ id: item.id, role: 'assistant', text: item.text, phase: item.phase, turnId: turn.id,
         order, replyToId: sender?.scope === 'group' ? sender.authorId : undefined, replyToName: sender?.scope === 'group' ? sender.authorName : undefined });
-      const activity = conversationActivity(['reasoning', 'plan'].includes(item.type) ? { ...item, status: turn.status === 'inProgress' ? 'inProgress' : 'completed' } : item);
+      const activity = conversationActivity(['reasoning', 'plan'].includes(item.type) ? { ...item, status: turn.status === 'inProgress' ? 'inProgress' : 'completed' } : item,
+        turn.status === 'interrupted');
       if (activity) {
         if (turn.status === 'interrupted' && activity.status === 'running') activity.status = 'interrupted';
         activities.push({ ...activity, turnId: turn.id, order });

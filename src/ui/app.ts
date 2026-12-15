@@ -1,7 +1,12 @@
+import { qqCommands } from '../qq-commands.ts';
+import { mountChatPanel, sizeComposer, updateChatTools, updateSend } from './chat-panel.ts';
+import { icon, type Icon } from './icons.ts';
+import { renderTaskProgress } from './task-progress.ts';
+import { renderConnection } from './connection.ts';
 import { App } from '@modelcontextprotocol/ext-apps';
 import { pluginVersion } from '../version.ts';
-import { renderMarkdown } from './markdown.ts';
-import { assistantText } from '../message-format.ts';
+import { bindDesktopSessions } from './desktop-sessions.ts';
+import { bindChatHistory, sessionKey } from './chat-history.ts';
 import { renderBindingQr } from './binding-qr.ts';
 import { bindLiveUi, hasLiveSettingsChanges, refreshLiveUi } from './live.ts';
 import { showFeedback, showModuleBadge, type FeedbackTone } from './feedback.ts';
@@ -13,6 +18,8 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 const mode = (window as any).__QQBOT_MODE__ as 'mcp' | 'http';
 let app: App | undefined;
 let state: any;
+let accountReady = false;
+let catalogReady = false;
 let draft: any;
 let savedDraft: any;
 let dirty = false;
@@ -31,7 +38,7 @@ let connectionError: string | undefined;
 let exited = false;
 type View = 'sessions' | 'settings';
 let view: View = 'sessions';
-let selectedRobot = false;
+let initialSelection = true;
 let selectedSession: string | undefined;
 let selectedSetting: string | undefined;
 const collapsedBots = new Set<string>();
@@ -46,17 +53,6 @@ let directSending = false;
 const dirtySessions = new Set<string>();
 const sessionEditors = new Map<string, HTMLElement>();
 const contextRequests = new Map<string, any>();
-const desktopDrafts = new Map<string, string>();
-let desktopThreads: any[] = [];
-let desktopCursor: string | null = null;
-let desktopGeneration = 0;
-let desktopJobsLoading = false;
-type ChatRecord = { threadId?: string | null; turnIds: string[]; messages: any[]; activities: any[]; activityOpen: Map<string, boolean>; previews: Map<string, string>; activeTurnId?: string; pending: any[]; optimistic: any[]; draft: string; draftRevision: number; scrollTop: number; followLatest: boolean; loaded: boolean; loading: boolean; olderLoaded: boolean; nextCursor?: string | null; lastActive?: number; error?: string; taskError?: string; sending?: boolean };
-const chats = new Map<string, ChatRecord>();
-const chatRecord = (key: string): ChatRecord => {
-  if (!chats.has(key)) chats.set(key, { turnIds: [], messages: [], activities: [], activityOpen: new Map(), previews: new Map(), pending: [], optimistic: [], draft: '', draftRevision: 0, scrollTop: 0, followLatest: true, loaded: false, loading: false, olderLoaded: false });
-  return chats.get(key)!;
-};
 type Field = { path: string; label: string; kind?: 'boolean' | 'number' | 'textarea' | 'lines' | 'select' | 'json'; options?: string[]; help?: string; wide?: boolean; list?: string; min?: number; max?: number };
 const fields: Record<string, Field[]> = {
   connectionFields: [{ path: 'cwd', label: '工作目录', wide: true, help: 'Codex 执行任务与保存交付文件的位置。' }],
@@ -79,7 +75,9 @@ const fields: Record<string, Field[]> = {
     { path: 'requireMention', label: '群聊仅回复 @机器人的消息', kind: 'boolean', wide: true, help: '开启后普通群消息不触发回复；@全体成员按下方开关处理。' },
     { path: 'replyToEveryone', label: '@全体成员时回复', kind: 'boolean', wide: true, help: '默认关闭。开启后 @全体成员可触发回复；关闭时不回复仅 @全体成员的消息，同时 @机器人仍会回复。' },
     { path: 'streaming', label: '私聊流式回复', kind: 'boolean', wide: true },
-    { path: 'showToolResults', label: '显示工具执行结果', kind: 'boolean', wide: true },
+    { path: 'sendInterimReplies', label: '即时发送 AI 中途回复', kind: 'boolean', wide: true,
+      help: '私聊和群聊中，AI 写完一段回复就发送，任务完成后再发最终答案。无需开启工具结果或长任务提醒。' },
+    { path: 'showToolResults', label: '显示工具执行结果', kind: 'boolean', wide: true, help: '将命令和工具的执行结果发到 QQ。' },
     { path: 'directPrompt', label: '私聊额外提示词', kind: 'textarea', wide: true },
     { path: 'groupPrompt', label: '群聊额外提示词', kind: 'textarea', wide: true },
     { path: 'textChunkLimit', label: '单条消息字符上限', kind: 'number' },
@@ -89,8 +87,8 @@ const fields: Record<string, Field[]> = {
     { path: 'imageGeneration.mode', label: '默认生图方式', kind: 'select', options: ['codex', 'api'] },
     { path: 'imageGeneration.delivery', label: '生成图发送方式', kind: 'select', options: ['inherit', 'automatic', 'manual'],
       help: '自动发图会在生成后发送到 QQ。按需发送可由工具或你本人交付图片。' },
-    { path: 'imageGeneration.imageOnly', label: '关闭 QQ 的 AI 文字回复', kind: 'boolean', wide: true,
-      help: '开启后，AI 回复和待确认事项在插件会话中查看。从下一轮生效。' },
+    { path: 'imageGeneration.imageOnly', label: '图片回复不附带 AI 文字', kind: 'boolean', wide: true,
+      help: '纯图片回复的配文留在插件会话。同时发出文档、压缩包等文件时保留使用说明。已经发送的中途回复不会撤回。' },
   ],
   imageApiFields: [
     { path: 'imageGeneration.model', label: 'API 生图模型', kind: 'select' },
@@ -122,16 +120,20 @@ const fields: Record<string, Field[]> = {
   ],
   runtimeFields: [
     { path: 'responsesTransport', label: 'OpenAI 模型连接方式', kind: 'select', options: ['http', 'auto'], help: '默认使用 HTTP 流式，避免 WebSocket 连接反复超时后才开始回复；自定义模型提供商保持原连接方式。' },
+    { path: 'reduceHistoryMedia', label: '精简历史媒体', kind: 'boolean', wide: true,
+      help: '使用 ChatGPT 登录和默认 HTTP 连接时，通过本机转发精简旧图片、音视频，保留本轮附件、工具结果、历史文字和原文件。需要逐张对比旧图时可引用原消息或关闭此项。' },
     { path: 'autoStart', label: '随 Codex 启动 QQ Bot', kind: 'boolean', wide: true, help: '默认开启：插件加载后自动连接已绑定的机器人。手动停止后，状态刷新不会重新启动连接。' },
     { path: 'webSearch', label: '网页搜索', kind: 'select', options: ['live', 'cached', 'indexed', 'disabled'] },
     { path: 'contextWindow', label: '默认上下文长度（Tokens）', kind: 'number', min: 0, help: '0 跟随 Codex 模型配置，例如可设置 128000。保存后下次回复生效；请勿超过模型支持的上限，实际可用容量以返回统计为准。' },
-    { path: 'desktopControl', label: '允许访问 Codex 桌面会话与网页', kind: 'boolean', wide: true, help: '允许完全访问的 QQ 会话调度已有桌面会话、只读读取内置浏览器中的网页和检查登录状态。目标会话沿用原有设置，网页访问保留原生账号和网站权限校验。' },
+    { path: 'desktopControl', label: '允许访问 Codex 桌面会话与网页', kind: 'boolean', wide: true, help: '允许完全访问的 QQ 会话在本机项目中新建 Codex 会话、向已有会话派发任务、只读查看内置浏览器网页和检查登录状态。已有会话保留原设置，网页访问保留原生账号和网站权限校验。' },
     { path: 'sessionIdleTimeout', label: '空闲会话回收（毫秒）', kind: 'number', min: 0, help: '填 0 可关闭闲置回收，默认 30 分钟。' },
     { path: 'messageHandling', label: '消息处理方式', kind: 'select', options: ['queue', 'steer'],
       help: '插话会把同一发起人的新消息补充到当前任务。群里其他人的消息按队列处理。' },
+    { path: 'mergeQueuedText', label: '合并排队中的连续文字', kind: 'boolean', wide: true, help: '排队模式下，同一人 3 秒内连续发来的纯文字合并处理，最多 4 条。首条任务立即执行，引用、附件和本机消息单独处理。' },
+    { path: 'taskFeedback', label: 'QQ 排队与长任务提醒', kind: 'boolean', wide: true, help: '显示排队位置。任务运行满 60 秒仍无回复时提醒一次，可用 /bot-status 查看进度。' },
     { path: 'processingTimeoutMs', label: '单次任务超时（毫秒）', kind: 'number' },
     { path: 'askTimeoutMs', label: '问题与审批等待时间（毫秒）', kind: 'number' },
-    { path: 'maxQueue', label: '每个会话最大排队数', kind: 'number' },
+    { path: 'maxQueue', label: '会话任务上限（含执行中）', kind: 'number' },
     { path: 'debug', label: '记录调试日志', kind: 'boolean', wide: true },
   ],
   advancedFields: [{ path: 'codexCommand', label: 'Codex 可执行文件', wide: true }, { path: 'codexArgs', label: 'App Server 附加启动参数', kind: 'lines', wide: true, help: '每行一个参数。' }],
@@ -169,7 +171,7 @@ async function api(action: string, payload: any = {}): Promise<any> {
     if (result.isError) throw new Error(value.error || '操作失败');
     return value;
   }
-  const readOnly = ['status', 'models', 'catalog', 'account', 'qr'].includes(action);
+  const readOnly = ['status', 'models', 'catalog', 'account', 'qr'].includes(action) && !Object.keys(payload).length;
   const response = await fetch(`/api/${action}`, readOnly ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   const value = await response.json();
   if (!response.ok) throw new Error(value.error || '操作失败');
@@ -199,9 +201,22 @@ function markDirty(): void {
   updateHeader();
 }
 
-const sessionKey = (session: any): string => `${session.scope}:${session.peerId}`;
-const sessionIdentity = (session: any): string => `${session.scope === 'group' ? '群聊' : '私聊'} · ${session.peerId}`;
-const sessionTitle = (session: any): string => session.name || sessionIdentity(session);
+const { chatRecord, loadConversation, renderChatMessages } = bindChatHistory({
+  api, submitChat, getApp: () => app, isSelected: key => selectedSession === key,
+  sessionFor: key => state.sessions.find((item: any) => sessionKey(item) === key),
+});
+const sessionScope = (session: any): string => session.scope === 'group' ? '群聊' : '私聊';
+const sessionIdentity = (session: any): string => `${sessionScope(session)} · ${session.peerId}`;
+function sessionTitle(session: any): string {
+  const name: string = session.name || session.peerId;
+  return /^[a-f\d]{20,}$/i.test(name) ? `${sessionScope(session)} · ${name.slice(-6)}` : name;
+}
+function lastSessionKey(): string { return 'qqbot.lastSession.' + state.config.appId; }
+const compactLayout = matchMedia('(max-width: 680px)');
+const { openDesktopSessions, refreshDesktopJobs } = bindDesktopSessions({
+  api, sessionTitle, sessionFor: key => state.sessions.find((item: any) => sessionKey(item) === key),
+});
+const awaitingReply = (session: any): boolean => state.pending?.some((item: any) => item.target.scope === session.scope && item.target.targetId === session.peerId);
 const directMentions = bindDirectMentions((target_id, cursor) => api('session', {
   action: 'groupMembers', scope: 'group', target_id, cursor,
 }), updateDirectSend);
@@ -209,9 +224,14 @@ const directMentions = bindDirectMentions((target_id, cursor) => api('session', 
 function updateHeader(): void {
   const button = $<HTMLButtonElement>('headerAction');
   const working = savingGlobal || readingSettings || busy;
-  button.hidden = view === 'settings' && selectedSetting === 'live';
+  button.hidden = view === 'settings' && (!dirty || selectedSetting === 'live');
   button.disabled = working || view === 'settings' && (!dirty || exited);
-  button.textContent = view === 'settings' ? savingGlobal ? '保存中…' : '保存' : state?.config.credentialsConfigured ? '刷新' : '＋ 绑定';
+  const title = view === 'settings' ? savingGlobal ? '保存中…' : '保存' : state?.config.credentialsConfigured ? '刷新' : '绑定';
+  if (button.title !== title) {
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    button.innerHTML = icon(view === 'settings' ? 'check' : title === '刷新' ? 'refresh' : 'plus');
+  }
   const save = $<HTMLButtonElement>('save'), reload = $<HTMLButtonElement>('reload');
   save.disabled = working || !dirty || exited;
   save.textContent = savingGlobal ? '保存中…' : '保存设置';
@@ -245,7 +265,6 @@ function updateHeader(): void {
     control.textContent = pendingAction === name ? pending : name === 'bind' && phase === 'waiting' ? '刷新二维码' : label;
     control.setAttribute('aria-busy', String(pendingAction === name));
   }
-  $('collectionSummary').textContent = view === 'settings' ? '7 项设置' : `1 个机器人 · ${state?.sessions?.length || 0} 个会话`;
 }
 
 function showDetail(tab?: string): void {
@@ -255,10 +274,21 @@ function showDetail(tab?: string): void {
   $('detailContent').hidden = !tab;
   $('detailFooter').hidden = !tab || tab === 'sessions' || tab === 'live';
   $('sessionTopbar').hidden = tab !== 'sessions';
+  $('panelName').hidden = tab === 'sessions';
   document.body.dataset.detailOpen = String(Boolean(tab));
   document.body.dataset.sessionOpen = String(tab === 'sessions');
   document.querySelector<HTMLElement>('.connection-actions')!.hidden = tab !== 'connection';
-  $('emptyDetailText').textContent = view === 'sessions' ? '选择一项会话以查看' : '选择一项设置以查看';
+  if (tab === 'connection' && !accountReady) void account();
+  if ((tab === 'models' || tab === 'media') && !catalogReady) void catalog();
+  if (tab === 'live') refreshLiveUi(state);
+  if (!tab) {
+    const needsBinding = view === 'sessions' && !state?.config.credentialsConfigured;
+    $('emptyDetailText').textContent = needsBinding ? '连接 QQ Bot' : view === 'sessions' ? '打开一段会话' : '设置';
+    $('emptyHint').textContent = needsBinding ? '用手机 QQ 扫码绑定机器人，开始第一段会话。'
+      : view === 'settings' ? '在侧栏选择要调整的项目。' : state?.sessions?.length ? '从侧栏选择会话，或按 Ctrl K 搜索。' : '收到 QQ 消息后，会话会显示在这里。';
+    $('emptyAction').hidden = !needsBinding;
+    $('emptyAction').textContent = '前往绑定';
+  }
   const key = ($('sessions').firstElementChild as HTMLElement | null)?.dataset.session;
   if (tab === 'sessions' && !wasSessionOpen && key) renderChatMessages(key);
 }
@@ -268,16 +298,21 @@ function setView(next: View): void {
   document.querySelectorAll<HTMLButtonElement>('[data-view-button]').forEach((button) => button.setAttribute('aria-selected', String(button.dataset.viewButton === view)));
   $('botList').hidden = view !== 'sessions'; $('settingsNavigation').hidden = view !== 'settings';
   const search = $<HTMLInputElement>('listSearch');
-  search.value = ''; search.placeholder = view === 'sessions' ? '搜索机器人或会话' : '搜索设置'; search.setAttribute('aria-label', search.placeholder);
-  if (view === 'sessions') showDetail(selectedRobot ? 'connection' : selectedSession ? 'sessions' : undefined);
-  else showDetail(selectedSetting);
+  search.value = ''; search.placeholder = view === 'sessions' ? '搜索会话' : '搜索设置'; search.setAttribute('aria-label', search.placeholder);
+  if (view === 'sessions') showDetail(selectedSession ? 'sessions' : undefined);
+  else {
+    if (!selectedSetting && !compactLayout.matches) selectedSetting = 'connection';
+    showDetail(selectedSetting);
+    document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach(button => button.setAttribute('aria-selected', String(button.dataset.tab === selectedSetting)));
+  }
   renderCollection(); updateHeader();
 }
 
 function selectSetting(tab: string): void {
   selectedSetting = tab;
+  $('manageBot').setAttribute('aria-pressed', String(tab === 'connection'));
   if (view !== 'settings') setView('settings');
-  showDetail(tab);
+  else showDetail(tab);
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((button) => button.setAttribute('aria-selected', String(button.dataset.tab === tab)));
   $('detailContent').scrollTop = 0;
   updateHeader();
@@ -311,14 +346,14 @@ function renderCollection(): void {
   $('botSessionCount').textContent = String(matches);
   $('botGroupStatus').dataset.active = String(Boolean(state.connected || pending));
   $('botGroupStatus').title = connectionLabel;
-  $('manageBot').setAttribute('aria-pressed', String(selectedRobot));
-  if (view === 'sessions' && query) $('collectionSummary').textContent = `${matches} 个匹配会话`;
+  $('manageBot').setAttribute('aria-pressed', String(view === 'settings' && selectedSetting === 'connection'));
+  $('collectionSummary').textContent = query ? `${matches} 个匹配会话` : '';
   let count = 0;
   document.querySelectorAll<HTMLButtonElement>('#settingsNavigation [data-tab]').forEach((button) => {
     const text = [...button.children].filter(child => !child.classList.contains('settings-module-state')).map(child => child.textContent).join(' ');
     button.hidden = !text.toLowerCase().includes(query); if (!button.hidden) count++;
   });
-  if (view === 'settings') $('collectionSummary').textContent = `${count} 项设置`;
+  if (view === 'settings') $('collectionSummary').textContent = query ? `${count} 项匹配设置` : '';
 }
 
 function emptyList(container: HTMLElement, text: string): void {
@@ -417,7 +452,7 @@ async function action(name: string, payload: any = {}, success?: string): Promis
     const result = await api(name, payload);
     showFeedback($('feedback'), name === 'start' && result.reconnecting ? '' : success || labels?.[2] || '', 'success');
     if (name === 'shutdown') exited = true;
-    else { exited = false; await refresh(true); }
+    else { exited = false; await refresh(); }
     return result;
   } catch (error) {
     showFeedback($('feedback'), '');
@@ -468,12 +503,20 @@ function renderSessions(botMatches?: boolean): number {
     const key = sessionKey(session);
     const title = sessionTitle(session);
     if (showAll || `${title} ${sessionIdentity(session)} ${effectiveModel(session)} ${session.activePreset || ''}`.toLowerCase().includes(query)) {
-      const row = listRow(title, `${sessionIdentity(session)} · ${effectiveModel(session)}`, session.readingReply ? '语音生成中' : session.busy ? '回复中' : session.queued ? '排队中' : '', key === selectedSession, session.busy, () => {
-        selectedRobot = false; selectedSession = key; showDetail('sessions'); renderCollection();
+      const status = awaitingReply(session) ? '等待回答' : session.task?.waiting ? '排队 ' + session.task.waiting
+        : session.readingReply ? '语音生成中' : session.busy ? '回复中' : session.queued ? '准备中' : '';
+      const row = listRow(title, `${sessionIdentity(session)} · ${effectiveModel(session)}`, status, key === selectedSession, session.busy, () => {
+        selectedSession = key;
+        try { localStorage.setItem(lastSessionKey(), key); } catch { /* Storage can be disabled in the host. */ }
+        showDetail('sessions'); renderCollection();
       });
+      const scope = document.createElement('span'); scope.className = 'session-scope';
+      scope.innerHTML = icon(session.scope === 'group' ? 'group' : 'user');
+      scope.setAttribute('aria-label', sessionScope(session));
+      row.prepend(scope);
       row.dataset.sessionKey = key; $('sessionList').append(row); matches++;
     }
-    if (key === selectedSession && view === 'sessions' && !selectedRobot) renderChat(session);
+    if (key === selectedSession && view === 'sessions') renderChat(session);
   }
   if (!$('sessionList').children.length) emptyList($('sessionList'), query ? '没有匹配的会话' : state.config.credentialsConfigured ? '收到 QQ 消息后，会话会显示在这里' : '绑定机器人后，会话会显示在这里');
   if (selectedSession && !(state.sessions || []).some((session: any) => sessionKey(session) === selectedSession)) {
@@ -494,285 +537,81 @@ function renderChat(session: any): void {
   const record = chatRecord(key);
   const current = $('sessions').firstElementChild as HTMLElement | null;
   if (current?.dataset.session !== key) {
-    const panel = document.createElement('div'); panel.className = 'chat-window'; panel.dataset.session = key;
-    const header = document.createElement('header'); header.className = 'chat-header';
-    const heading = document.createElement('div'); heading.className = 'chat-heading';
-    const titleRow = document.createElement('div'); titleRow.className = 'chat-title-row';
-    const title = document.createElement('h2'); title.id = 'chatTitle';
-    const rename = document.createElement('button'); rename.id = 'renameSession'; rename.className = 'rename-button'; rename.setAttribute('aria-label', '重命名会话'); rename.title = '重命名会话';
-    rename.innerHTML = '<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m12.7 3.3 4 4M3 17l4.2-.8L17 6.4a1.8 1.8 0 0 0-3.4-3.4L3.8 12.8 3 17Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-    rename.onclick = () => openRenameSession(state.sessions.find((item: any) => sessionKey(item) === key));
-    const taskStatus = document.createElement('span'); taskStatus.id = 'chatTaskStatus'; taskStatus.className = 'chat-task-status'; taskStatus.setAttribute('role', 'status');
-    titleRow.append(title, rename, taskStatus);
-    const context = document.createElement('p'); context.id = 'chatContextOperation'; context.className = 'context-operation'; context.setAttribute('role', 'status');
-    heading.append(titleRow);
-    const actions = document.createElement('div'); actions.className = 'row chat-header-actions';
-    const stop = document.createElement('button'); stop.id = 'chatStop'; stop.textContent = '中止';
-    stop.onclick = async () => {
-      const pending = new Set(record.optimistic.map(item => item.id));
-      const result = await action('session', { scope: session.scope, target_id: session.peerId, action: 'stop' }, '已请求中止');
-      if (result) { record.optimistic = record.optimistic.filter(item => !pending.has(item.id)); renderChatMessages(key); }
-    };
-    const settings = document.createElement('button'); settings.id = 'openSessionSettings'; settings.textContent = '会话设置';
-    settings.onclick = () => openSessionSettings(state.sessions.find((item: any) => sessionKey(item) === key));
-    actions.append(stop, settings);
-    const direct = document.createElement('button'); direct.id = 'openDirectMessage'; direct.textContent = '直接发送'; direct.title = '通过机器人直接发送原文';
-    direct.onclick = () => openDirectMessage(key); actions.append(direct);
-    const desktop = document.createElement('button'); desktop.id = 'openDesktopSessions'; desktop.textContent = '项目会话'; desktop.title = '查看和调度 Codex 中其他项目的会话';
-    desktop.onclick = () => { void openDesktopSessions(key); }; actions.append(desktop);
-    header.append(heading, actions);
-    const history = document.createElement('div'); history.id = 'chatHistory'; history.className = 'chat-history'; history.setAttribute('aria-label', '聊天记录');
-    const composer = document.createElement('form'); composer.className = 'chat-composer'; composer.id = 'chatComposer';
-    const box = document.createElement('div'); box.className = 'composer-box';
-    const input = document.createElement('textarea'); input.id = 'chatInput'; input.setAttribute('aria-label', '输入消息'); input.placeholder = '输入消息，继续这段会话'; input.value = record.draft;
-    const tools = document.createElement('div'); tools.className = 'composer-actions';
-    const shortcut = document.createElement('small'); shortcut.textContent = 'Enter 发送 · Shift+Enter 换行';
-    const send = document.createElement('button'); send.id = 'chatSend'; send.className = 'primary'; send.type = 'submit'; send.textContent = '发送 ↑';
-    const contextUsage = document.createElement('small'); contextUsage.id = 'chatContextUsage'; contextUsage.className = 'context-usage'; contextUsage.setAttribute('role', 'status');
-    const info = document.createElement('div'); info.className = 'composer-info'; info.append(shortcut, contextUsage);
-    tools.append(info, send); box.append(input, tools);
-    const error = document.createElement('p'); error.id = 'chatSendError'; error.className = 'chat-error'; error.setAttribute('role', 'alert');
-    const note = document.createElement('p'); note.className = 'composer-note'; note.textContent = '与 QQ 共用会话，AI 回复会同步到 QQ。';
-    composer.append(box, error, note); composer.onsubmit = (event) => { event.preventDefault(); void submitChat(session); };
-    const resize = () => { input.style.height = 'auto'; input.style.height = `${Math.min(180, Math.max(62, input.scrollHeight))}px`; };
-    input.oninput = () => { record.draft = input.value; record.draftRevision++; resize(); send.disabled = Boolean(record.sending) || !state.connected || !input.value.trim(); };
-    input.onkeydown = (event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!send.disabled) composer.requestSubmit(); } };
-    const timeline = document.createElement('div'); timeline.className = 'chat-timeline';
-    const latest = document.createElement('button'); latest.id = 'scrollToLatest'; latest.className = 'scroll-latest'; latest.textContent = '↓'; latest.setAttribute('aria-label', '回到最新消息'); latest.hidden = true;
-    latest.onclick = () => history.scrollTo({ top: history.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-    history.onscroll = () => {
-      if (!history.clientHeight) return;
-      record.scrollTop = history.scrollTop;
-      record.followLatest = history.scrollHeight - history.scrollTop - history.clientHeight < 100;
-      latest.hidden = record.followLatest;
-    };
-    timeline.append(history, latest); panel.append(context, timeline);
-    $('sessionTopbar').replaceChildren(header);
-    panel.append(composer);
-    $('sessions').replaceChildren(panel); resize(); renderChatMessages(key);
+    const latest = () => state.sessions.find((item: any) => sessionKey(item) === key) || session;
+    mountChatPanel(key, record.draft, {
+      rename: () => openRenameSession(latest()),
+      settings: section => {
+        openSessionSettings(latest());
+        if (!section) return;
+        const body = $('sessionSettingsBody');
+        const inherited = body.querySelector<HTMLInputElement>('[data-field="followGlobal"]');
+        const control = section === 'context' ? body.querySelector<HTMLElement>('#compactContext')
+          : inherited?.checked ? inherited : body.querySelector<HTMLElement>('[data-field="' + section + '"]');
+        control?.scrollIntoView({ block: 'center' });
+        control?.focus({ preventScroll: true });
+      },
+      direct: () => openDirectMessage(key),
+      projects: () => void openDesktopSessions(key),
+      send: () => submitChat(latest()),
+      stop: async () => {
+        const pending = new Set(record.optimistic.map(item => item.id));
+        const result = await action('session', { scope: session.scope, target_id: session.peerId, action: 'stop' }, '已请求中止');
+        if (result) { record.optimistic = record.optimistic.filter(item => !pending.has(item.id)); renderChatMessages(key); }
+      },
+      draft: text => {
+        record.draft = text; record.draftRevision++;
+        updateSend(state.connected, Boolean(record.sending), text);
+      },
+      scroll: (top, follow) => { record.scrollTop = top; record.followLatest = follow; },
+      modelList: async () => {
+        if (!catalogReady) await catalog();
+        return Array.from($<HTMLDataListElement>('models').options, option => option.value);
+      },
+      modelDefaults: () => latest().settings || latest(),
+      updateModel: async (model, effort) => {
+        if (dirtySessions.has(key)) throw new Error('会话设置还有未保存的修改，请先保存或放弃。');
+        if (latest().busy || latest().queued) throw new Error('请在当前任务完成后切换模型。');
+        await api('session', { scope: session.scope, target_id: session.peerId, action: 'configure', settings: { model, effort } });
+        sessionEditors.delete(key);
+        await refresh();
+      },
+    });
+    renderChatMessages(key);
   }
   $('chatTitle').textContent = sessionTitle(session); $('chatTitle').title = sessionIdentity(session);
+  $('chatScope').textContent = sessionTitle(session).startsWith(sessionScope(session)) ? '' : sessionScope(session);
   $('chatStorage').textContent = session.storage?.directory ? `存储目录：${session.storage.directory}` : '';
   $('chatStorage').title = session.storage?.directory || '';
   const permissions = session.permissions || state.config;
   $('chatPermissions').textContent = `${labels[permissions.sandbox] || ''} · ${labels[permissions.approvalPolicy] || ''} · ${permissions.networkAccess ? '允许联网' : '命令不联网'} · ${labels[permissions.webSearch] || '网页搜索'}`;
-  record.taskError = session.lastError;
+  if (record.taskError !== session.lastError) { record.taskError = session.lastError; renderChatMessages(key); }
   const values = session.settings || session;
-  const custom = ['model', 'modelProvider', 'effort', 'preset', 'cwd', 'sandbox', 'approvalPolicy', 'approvalsReviewer', 'networkAccess', 'webSearch'].some((name) => values[name] && values[name] !== '(Codex default)') || values.prompt != null || values.contextWindow != null;
+  const custom = ['model', 'modelProvider', 'effort', 'preset', 'cwd', 'sandbox', 'approvalPolicy', 'approvalsReviewer', 'networkAccess', 'webSearch', 'imageMode'].some((name) => values[name] && values[name] !== '(Codex default)') || values.prompt != null || values.contextWindow != null;
+  const images = state.config.imageGeneration;
+  const imageMode = session.imageSettings?.mode || values.imageMode || images.mode;
+  const autoSend = images.delivery === 'automatic' || (images.delivery || 'inherit') === 'inherit' && state.config.sendFile?.sendPresentedFiles;
+  $('chatImageMode').textContent = `${imageMode === 'api' ? labels.api : 'Codex 内置生图'} · ${autoSend ? '自动发图' : '按需发图'}`;
+  $('chatDeliveryNote').textContent = !state.connected ? 'QQ 尚未连接，连接成功后可发送消息。'
+    : images.imageOnly ? '文字和文件说明会同步到 QQ。纯图片回复的配文留在这里。'
+    : '与 QQ 共用会话，AI 回复会同步到 QQ。';
   const operation = contextRequests.get(key) || session.contextOperation;
   const progress = operation?.status === 'running' ? operation.kind === 'compact' ? '正在压缩历史' : '正在重置上下文' : undefined;
-  $('chatState').textContent = `${session.readingReply ? '正在生成回复语音' : progress || (session.busy ? 'AI 正在回复' : session.queued ? '正在准备会话' : '已就绪')} · ${effectiveModel(session)} · ${custom ? '独立设置' : '跟随全局设置'}`;
-  const waiting = state.pending?.some((item: any) => item.target.scope === session.scope && item.target.targetId === session.peerId);
-  const taskStatus = progress || (waiting ? '等待回答' : session.busy ? `回复中${session.queued > 1 ? ` · 排队 ${session.queued - 1}` : ''}` : session.queued ? `排队 ${session.queued}` : '');
-  $('chatTaskStatus').textContent = taskStatus; $('chatTaskStatus').hidden = !taskStatus;
+  const taskStatus = progress || (awaitingReply(session) ? '等待回答' : session.task?.phase ||
+    (session.readingReply ? '正在生成回复语音' : session.busy ? '回复中' : session.queued ? '正在准备会话' : ''));
+  $('chatState').textContent = [taskStatus || '已就绪', effectiveModel(session), custom ? '独立设置' : '跟随全局设置'].join(' · ');
+  updateChatTools(effectiveModel(session), values.effort || state.config.presets?.[values.preset || state.config.preset]?.effort || state.config.effort || '',
+    labels[permissions.sandbox] || '默认权限', values.cwd || session.cwd || state.config.cwd || '');
+  renderTaskProgress(session.task, taskStatus);
   renderContextUsage(session);
-  $<HTMLButtonElement>('chatStop').disabled = !session.busy && !session.queued;
+  $('chatStop').hidden = !session.busy && !session.queued;
   $<HTMLButtonElement>('openDirectMessage').disabled = !state.connected || directSending;
-  $<HTMLButtonElement>('chatSend').disabled = !state.connected || !record.draft.trim() || Boolean(record.sending);
-  $('chatSend').textContent = record.sending ? '提交中…' : '发送 ↑';
+  updateSend(state.connected, Boolean(record.sending), record.draft);
+  $('chatSendError').textContent = record.error || (!state.connected ? 'QQ 尚未连接，连接恢复后可发送消息。' : '');
   if ($<HTMLDialogElement>('sessionSettingsDialog').open && $('sessionSettingsDialog').dataset.session === key) {
     $<HTMLButtonElement>('saveSession').disabled = Boolean(session.busy || session.queued || $('saveSession').dataset.saving) || !dirtySessions.has(key);
   }
   renderContextOperation(session);
-  if (view === 'sessions' && (!record.loaded || record.threadId !== (session.threadId || null) || session.busy || session.queued || record.lastActive !== session.lastActive)) void loadConversation(session);
-}
-
-async function loadConversation(session: any, cursor?: string, force = false): Promise<void> {
-  const key = sessionKey(session); const record = chatRecord(key);
-  if (record.loading) return;
-  if (!force && !cursor && record.loaded && !session.busy && !session.queued && record.lastActive === session.lastActive && record.threadId === (session.threadId || null)) return;
-  record.loading = true; record.error = undefined;
-  try {
-    const data = await api('session', { scope: session.scope, target_id: session.peerId, action: 'history', ...(cursor ? { cursor } : {}) });
-    if (record.threadId !== data.threadId) { record.turnIds = []; record.messages = []; record.activities = []; record.activityOpen.clear(); record.previews.clear(); record.scrollTop = 0; record.followLatest = true; record.olderLoaded = false; record.nextCursor = null; }
-    record.threadId = data.threadId;
-    const turns = new Set(data.turnIds || []);
-    const order = [...(data.turnIds || [])].reverse();
-    record.turnIds = [...new Set<string>(cursor ? [...order, ...record.turnIds] : [...record.turnIds.filter(id => !turns.has(id)), ...order])];
-    const retained = record.messages.filter((message) => !turns.has(message.turnId));
-    const combined = cursor ? [...data.messages, ...retained] : [...retained, ...data.messages];
-    record.messages = [...new Map(combined.map((message: any) => [message.id, message])).values()];
-    record.activities = [...new Map([...record.activities.filter((item) => !turns.has(item.turnId)), ...(data.activities || [])].map((item: any) => [item.id, item])).values()];
-    record.activeTurnId = data.activeTurnId;
-    if (cursor || !record.olderLoaded) record.nextCursor = data.nextCursor;
-    if (cursor) record.olderLoaded = true;
-    record.pending = data.pending || [];
-    if (!cursor) for (const message of data.messages.filter((item: any) => item.role === 'user' && item.source === 'local')) {
-      const index = record.optimistic.findIndex(item => item.text === message.text && !item.knownUserIds.includes(message.id));
-      if (index < 0) continue;
-      record.optimistic.splice(index, 1);
-      for (const pending of record.optimistic) if (!pending.knownUserIds.includes(message.id)) pending.knownUserIds.push(message.id);
-    }
-    record.loaded = true; record.lastActive = session.lastActive;
-  } catch (error) { record.error = error instanceof Error ? error.message : String(error); }
-  finally { record.loading = false; if (selectedSession === key) renderChatMessages(key, Boolean(cursor)); }
-}
-
-function fileCard(file: { path: string; name: string; image?: boolean }, key: string): HTMLElement {
-  const record = chatRecord(key); const card = document.createElement('figure'); card.className = 'message-file';
-  card.dataset.filePath = file.path;
-  const image = file.image ?? /\.(png|jpe?g|gif|webp|bmp)(?:\?.*)?$/i.test(file.path);
-  const show = (url: string) => { const img = document.createElement('img'); img.src = url; img.alt = file.name; img.loading = 'lazy'; card.replaceChildren(img); const caption = document.createElement('figcaption'); caption.textContent = file.name; card.append(caption); };
-  const cached = record.previews.get(file.path); if (cached && image) { show(cached); return card; }
-  const button = document.createElement('button'); button.type = 'button'; button.className = 'file-button'; button.textContent = `${image ? '查看图片' : '复制文件路径'} · ${file.name}`; button.title = file.path;
-  button.onclick = async () => {
-    if (/^https?:/i.test(file.path)) { if (app) await app.openLink({ url: file.path }); else window.open(file.path, '_blank', 'noopener,noreferrer'); return; }
-    if (!image) { try { await navigator.clipboard.writeText(file.path); button.textContent = '路径已复制'; } catch { button.textContent = file.path; } return; }
-    button.disabled = true; button.textContent = '正在读取图片…';
-    try { const session = state.sessions.find((item: any) => sessionKey(item) === key); const result = await api('session', { scope: session.scope, target_id: session.peerId, action: 'preview', file_path: file.path }); record.previews.set(file.path, result.dataUrl); show(result.dataUrl); }
-    catch (error) { button.textContent = error instanceof Error ? error.message : String(error); button.disabled = false; }
-  };
-  card.append(button); return card;
-}
-
-function localFileKey(path: string): string {
-  let local = path.replace(/^sandbox:/i, '');
-  if (/^file:/i.test(local)) { try { local = decodeURIComponent(new URL(local).pathname).replace(/^\/([a-z]:)/i, '$1'); } catch { /* A malformed link stays a literal file reference. */ } }
-  local = local.replace(/\\/g, '/');
-  return /^[a-z]:/i.test(local) ? local.toLowerCase() : local;
-}
-
-function richText(text: string, key: string, files: Array<{ path: string; name: string; image?: boolean; aliases?: string[] }> = []): HTMLElement {
-  const rendered = renderMarkdown(text);
-  const shown = new Set<string>();
-  for (const file of rendered.querySelectorAll<HTMLElement>('[data-qq-file]')) {
-    const path = file.dataset.qqFile!;
-    const sent = files.find(entry => [entry.path, ...(entry.aliases || [])].some(alias => localFileKey(alias) === localFileKey(path)));
-    const fileKey = localFileKey(sent?.path || path);
-    if (shown.has(fileKey)) { file.replaceWith(document.createTextNode(file.textContent || '')); continue; }
-    shown.add(fileKey);
-    file.replaceWith(fileCard(sent || { path, name: file.textContent || path.replace(/\\/g, '/').split('/').pop()! }, key));
-  }
-  for (const link of rendered.querySelectorAll<HTMLAnchorElement>('a[href]')) link.onclick = (event) => { if (app) { event.preventDefault(); void app.openLink({ url: link.href }); } };
-  return rendered;
-}
-
-function renderChatMessages(key: string, older = false): void {
-  if ($('sessions').firstElementChild?.getAttribute('data-session') !== key) return;
-  const container = $('chatHistory'); const record = chatRecord(key);
-  const focus = document.activeElement as HTMLElement | null;
-  const focusedActivity = focus?.tagName === 'SUMMARY' && container.contains(focus) ? focus.parentElement?.dataset.activityKey : undefined;
-  const logPositions = new Map<string, number>();
-  for (const log of container.querySelectorAll<HTMLElement>('.activity-tool > pre')) {
-    const activityKey = log.parentElement?.dataset.activityKey; if (activityKey) logPositions.set(activityKey, log.scrollTop);
-  }
-  const oldHeight = container.scrollHeight; const oldTop = container.scrollTop;
-  const { scrollTop, followLatest } = record;
-  const messages = document.createElement('div'); messages.className = 'chat-messages';
-  if (record.nextCursor) {
-    const more = document.createElement('button'); more.className = 'load-history'; more.textContent = '加载更早消息';
-    more.onclick = async () => { const session = state.sessions.find((item: any) => sessionKey(item) === key); if (session) { more.disabled = true; more.textContent = '正在加载…'; await loadConversation(session, record.nextCursor!, true); } };
-    messages.append(more);
-  }
-  const all = [...record.messages, ...record.optimistic]; const activityTurns = new Set<string>();
-  const activityGroup = (turnId: string) => {
-    if (!turnId || activityTurns.has(turnId)) return; activityTurns.add(turnId);
-    const comments = all.filter((message) => message.turnId === turnId && message.phase === 'commentary');
-    const activities = record.activities.filter((item) => item.turnId === turnId);
-    const terminal = activities.find(item => item.kind === 'turnStatus');
-    const tools = activities.filter(item => item !== terminal);
-    if (!comments.length && !tools.length && (terminal || turnId !== record.activeTurnId)) {
-      if (terminal) {
-        const notice = document.createElement('p'); notice.className = 'turn-status'; notice.textContent = terminal.label;
-        messages.append(notice);
-      }
-      return;
-    }
-    const details = document.createElement('details'); details.className = 'turn-activity'; details.dataset.turn = turnId;
-    details.dataset.activityKey = `turn:${turnId}`;
-    details.open = record.activityOpen.get(turnId) ?? turnId === record.activeTurnId;
-    let renderedOpen = details.open;
-    details.ontoggle = () => { if (details.isConnected && details.open !== renderedOpen) { record.activityOpen.set(turnId, details.open); renderedOpen = details.open; } };
-    const summary = document.createElement('summary');
-    const thinking = tools.some(tool => tool.kind === 'reasoning' && tool.status === 'running');
-    const label = document.createElement('span'); label.className = 'activity-label';
-    label.textContent = terminal?.label ?? (turnId === record.activeTurnId ? thinking ? '正在思考' : '正在处理' : tools.some(tool => tool.kind === 'reasoning') ? '思考与活动' : '活动');
-    const count = document.createElement('span'); count.className = 'activity-count'; count.textContent = tools.length ? tools.map((tool) => tool.label).filter((label, index, values) => values.indexOf(label) === index).join(' · ') : comments.length ? `${comments.length} 条进展` : '等待模型响应…';
-    summary.append(label, count); details.append(summary);
-    const body = document.createElement('div'); body.className = 'activity-body';
-    const entries = [...comments.map((comment, index) => ({ comment, tool: null as any, order: comment.order ?? index })),
-      ...tools.map((tool, index) => ({ tool, comment: null as any, order: tool.order ?? comments.length + index }))].sort((a, b) => a.order - b.order);
-    for (const { comment, tool } of entries) {
-      if (comment) { const entry = richText(comment.text, key); entry.classList.add('activity-comment'); body.append(entry); continue; }
-      const prose = tool.kind === 'reasoning' || tool.kind === 'plan';
-      const entry = document.createElement('details'); entry.className = `activity-tool${prose ? ' activity-prose' : ''}`; entry.dataset.status = tool.status; entry.dataset.kind = tool.kind;
-      const openKey = `tool:${tool.id}`;
-      entry.dataset.activityKey = openKey;
-      entry.open = record.activityOpen.get(openKey) ?? (prose && tool.status === 'running');
-      let renderedOpen = entry.open;
-      entry.ontoggle = () => { if (entry.isConnected && entry.open !== renderedOpen) { record.activityOpen.set(openKey, entry.open); renderedOpen = entry.open; } };
-      const title = document.createElement('summary'); title.textContent = `${tool.status === 'failed' ? '未完成 · ' : tool.status === 'interrupted' ? '已中止 · ' : ''}${tool.kind === 'reasoning' && tool.status === 'running' ? '正在思考' : tool.label}`; entry.append(title);
-      if (tool.detail) {
-        const detail = prose ? richText(tool.detail, key) : document.createElement('pre');
-        if (!prose) detail.textContent = tool.detail;
-        entry.append(detail);
-      } else if (prose && tool.status === 'running') {
-        const pending = document.createElement('p'); pending.className = 'activity-placeholder'; pending.textContent = tool.kind === 'reasoning' ? '正在等待思考摘要…' : '正在整理计划…'; entry.append(pending);
-      }
-      body.append(entry);
-    }
-    details.append(body); messages.append(details);
-  };
-  let activityPosition = 0;
-  const positions = new Map(record.turnIds.map((id, index) => [id, index]));
-  for (const message of all) {
-    const position = positions.get(message.turnId);
-    if (position !== undefined) while (activityPosition < position) activityGroup(record.turnIds[activityPosition++]!);
-    if (message.role === 'assistant') activityGroup(message.turnId || '');
-    if (message.phase === 'commentary') continue;
-    const article = document.createElement('article'); article.className = 'chat-message'; article.dataset.role = message.role; article.dataset.phase = message.phase || '';
-    const author = document.createElement('span'); author.className = 'message-author';
-    const member = (name?: string, id?: string) => name && name !== id ? `${name}${id ? ` · ${id.slice(0, 6)}` : ''}` : id ? `成员 ${id.length > 12 ? `${id.slice(0, 6)}…${id.slice(-4)}` : id}` : name || 'QQ 用户';
-    author.textContent = message.role === 'assistant' ? message.replyToId || message.replyToName ? `QQ Bot → ${member(message.replyToName, message.replyToId)}` : ''
-      : message.scope === 'group' ? member(message.authorName, message.authorId) : '';
-    author.title = message.role === 'assistant' ? message.replyToId || '' : message.authorId || '';
-    const text = message.role === 'assistant' ? richText(message.text, key, message.files) : document.createElement('div');
-    if (message.role !== 'assistant') { text.className = 'message-text'; text.textContent = message.text; }
-    article.append(author, text);
-    for (const file of message.files || []) if (![...text.querySelectorAll<HTMLElement>('.message-file')].some(card => card.dataset.filePath === file.path)) article.append(fileCard(file, key));
-    if (message.role === 'assistant' && message.text) {
-      const copy = document.createElement('button'); copy.className = 'copy-message'; copy.type = 'button'; copy.textContent = '复制'; copy.setAttribute('aria-label', '复制回复');
-      copy.onclick = async () => { try { await navigator.clipboard.writeText(assistantText(message.text, 'ui')); copy.textContent = '已复制'; } catch { copy.textContent = '复制失败'; } };
-      article.append(copy);
-    }
-    messages.append(article);
-  }
-  while (activityPosition < record.turnIds.length) activityGroup(record.turnIds[activityPosition++]!);
-  for (const tool of record.activities) activityGroup(tool.turnId || '');
-  if (record.activeTurnId) activityGroup(record.activeTurnId);
-  if (!record.messages.length && !record.optimistic.length) {
-    const emptyState = document.createElement('div'); emptyState.className = 'chat-empty';
-    const title = document.createElement('strong'); title.textContent = record.loaded ? '开始这段对话' : '正在读取会话';
-    const hint = document.createElement('span'); hint.textContent = 'QQ 与这里的消息会使用同一段 AI 上下文。';
-    emptyState.append(title, hint); messages.append(emptyState);
-  }
-  for (const pending of record.pending) {
-    const question = document.createElement('section'); question.className = 'chat-pending';
-    const title = document.createElement('h3'); title.textContent = '等待你的回答';
-    const text = document.createElement('p'); text.textContent = pending.text;
-    const options = document.createElement('div'); options.className = 'row';
-    for (const [index, label] of (pending.options || []).entries()) {
-      if (pending.multiple) { const choice = document.createElement('span'); choice.textContent = `${index + 1}. ${label}`; options.append(choice); continue; }
-      const button = document.createElement('button'); button.textContent = label;
-      button.onclick = () => { const session = state.sessions.find((item: any) => sessionKey(item) === key); if (session) void submitChat(session, `/answer ${pending.token} ${index + 1}`); };
-      options.append(button);
-    }
-    if (pending.multiple) { const hint = document.createElement('p'); hint.textContent = '在输入框填写多个编号，以逗号分隔。'; question.append(hint); }
-    question.append(title, text, options); messages.append(question);
-  }
-  if (record.error || record.taskError) { const error = document.createElement('p'); error.textContent = record.error || record.taskError || ''; error.className = 'chat-error'; error.setAttribute('role', 'alert'); messages.append(error); }
-  container.replaceChildren(messages);
-  for (const log of container.querySelectorAll<HTMLElement>('.activity-tool > pre')) log.scrollTop = logPositions.get(log.parentElement?.dataset.activityKey || '') || 0;
-  if (focusedActivity) {
-    const restored = [...container.querySelectorAll<HTMLElement>('details[data-activity-key]')].find(item => item.dataset.activityKey === focusedActivity);
-    restored?.querySelector<HTMLElement>(':scope > summary')?.focus({ preventScroll: true });
-  }
-  if (container.clientHeight) {
-    container.scrollTop = older ? oldTop + container.scrollHeight - oldHeight : followLatest ? container.scrollHeight : scrollTop;
-    record.scrollTop = container.scrollTop;
-    record.followLatest = container.scrollHeight - container.scrollTop - container.clientHeight < 100;
-    $('scrollToLatest').hidden = record.followLatest;
-  }
+  if (view === 'sessions') void loadConversation(session);
 }
 
 async function submitChat(session: any, answer?: string): Promise<void> {
@@ -784,15 +623,17 @@ async function submitChat(session: any, answer?: string): Promise<void> {
   const submittedRevision = record.draftRevision;
   const knownUserIds = record.messages.filter(item => item.role === 'user' && item.source === 'local').map(item => item.id);
   if (selectedSession === key) $('chatSendError').textContent = '';
-  if (selectedSession === key) { $<HTMLButtonElement>('chatSend').disabled = true; $('chatSend').textContent = '提交中…'; }
+  if (selectedSession === key) updateSend(state.connected, true, record.draft);
   try {
     await api('session', { scope: session.scope, target_id: session.peerId, action: 'chat', text });
-    if (!record.pending.length) record.optimistic.push({ id: `local-pending-${Date.now()}`, role: 'user', source: 'local', text, knownUserIds });
+    if (!record.pending.length && qqCommands.has(text.split(/\s+/, 1)[0]!.toLowerCase())) {
+      if (selectedSession === key) showFeedback($('feedback'), '命令已提交，回复将发往 QQ。', 'success');
+    } else if (!record.pending.length) record.optimistic.push({ id: `local-pending-${Date.now()}`, role: 'user', source: 'local', text, knownUserIds });
     if (!answer && record.draftRevision === submittedRevision) {
       record.draft = '';
-      if (selectedSession === key) { const input = $<HTMLTextAreaElement>('chatInput'); input.value = ''; input.style.height = '62px'; }
+      if (selectedSession === key) { const input = $<HTMLTextAreaElement>('chatInput'); input.value = ''; sizeComposer(input); }
     }
-    renderChatMessages(key); await refresh(true);
+    renderChatMessages(key); await refresh();
     const current = state.sessions.find((item: any) => sessionKey(item) === key);
     if (current) await loadConversation(current, undefined, true);
   } catch (error) {
@@ -803,9 +644,9 @@ async function submitChat(session: any, answer?: string): Promise<void> {
   finally {
     record.sending = false;
     if (selectedSession === key) {
-      $<HTMLButtonElement>('chatSend').disabled = !state.connected || !record.draft.trim(); $('chatSend').textContent = '发送 ↑';
+      updateSend(state.connected, false, record.draft);
       const input = $('chatInput');
-      if (restoreFocus && view === 'sessions' && !selectedRobot && !document.querySelector('dialog[open]') && [document.body, input, $('chatSend')].includes(document.activeElement as HTMLElement)) input.focus({ preventScroll: true });
+      if (restoreFocus && view === 'sessions' && !document.querySelector('dialog[open]') && [document.body, input, $('chatSend')].includes(document.activeElement as HTMLElement)) input.focus({ preventScroll: true });
     }
   }
 }
@@ -887,126 +728,6 @@ function openDirectMessage(key: string): void {
   dialog.showModal(); $<HTMLTextAreaElement>('directMessageText').focus();
 }
 
-function desktopSourceSession(): any {
-  const key = $('desktopSessionsDialog').dataset.session;
-  return state.sessions.find((session: any) => sessionKey(session) === key);
-}
-async function desktopApi(payload: any): Promise<any> {
-  const session = desktopSourceSession();
-  if (!session) throw new Error('发起任务的 QQ 会话已不存在。');
-  return api('session', { ...payload, scope: session.scope, target_id: session.peerId, operation: payload.action, action: 'desktop' });
-}
-function saveDesktopDraft(): void {
-  const dialog = $('desktopSessionsDialog');
-  if (dialog.dataset.thread) desktopDrafts.set(`${dialog.dataset.session}:${dialog.dataset.thread}`, $<HTMLTextAreaElement>('desktopPrompt').value);
-}
-function updateDesktopSend(): void {
-  $<HTMLButtonElement>('desktopDispatch').disabled = Boolean($('desktopDispatch').dataset.sending) || !($('desktopSessionsDialog').dataset.thread && $<HTMLTextAreaElement>('desktopPrompt').value.trim());
-}
-function desktopOptions(preferred?: string): void {
-  const select = $<HTMLSelectElement>('desktopThreadList');
-  const query = $<HTMLInputElement>('desktopSearch').value.trim().toLowerCase();
-  const project = $<HTMLSelectElement>('desktopProject').value;
-  const shown = desktopThreads.filter(thread => (!project || thread.cwd === project) && (!query || `${thread.title} ${thread.cwd}`.toLowerCase().includes(query)));
-  select.replaceChildren(...shown.map(thread => {
-    const option = document.createElement('option'); option.value = thread.id; option.textContent = thread.title || '未命名会话'; option.title = `${thread.title}\n${thread.cwd || ''}`; return option;
-  }));
-  select.value = preferred && shown.some(thread => thread.id === preferred) ? preferred : shown[0]?.id || '';
-  $('desktopListStatus').textContent = `${shown.length} 个匹配会话${desktopCursor ? ' · 可继续加载较早会话' : ''}`;
-  $('desktopMore').hidden = !desktopCursor;
-  void selectDesktopThread();
-}
-async function selectDesktopThread(): Promise<void> {
-  saveDesktopDraft();
-  const dialog = $('desktopSessionsDialog'); const id = $<HTMLSelectElement>('desktopThreadList').value;
-  dialog.dataset.thread = id;
-  $<HTMLTextAreaElement>('desktopPrompt').value = desktopDrafts.get(`${dialog.dataset.session}:${id}`) || '';
-  updateDesktopSend(); $('desktopHistory').replaceChildren();
-  const thread = desktopThreads.find(thread => thread.id === id);
-  $('desktopTargetTitle').textContent = thread?.title || '选择一项会话'; $('desktopTargetInfo').textContent = thread?.cwd || '';
-  const link = $<HTMLAnchorElement>('desktopOpenTarget'); link.hidden = !id; link.href = `codex://threads/${encodeURIComponent(id)}`;
-  if (!id) return;
-  const generation = desktopGeneration;
-  $('desktopHistory').textContent = '正在读取近期回复与状态…';
-  try {
-    const result = await desktopApi({ action: 'read', thread_id: id });
-    if (generation !== desktopGeneration || dialog.dataset.thread !== id) return;
-    const list = document.createDocumentFragment();
-    for (const turn of [...(result.turns || [])].reverse()) for (const item of turn.items || []) {
-      if (!['userMessage', 'agentMessage'].includes(item.type)) continue;
-      const text = item.type === 'userMessage' ? (item.content || []).filter((part: any) => part.type === 'text').map((part: any) => part.text).join('\n') : item.text;
-      if (!text) continue;
-      const article = document.createElement('article'); const label = document.createElement('small'); label.textContent = item.type === 'userMessage' ? '用户' : item.phase === 'commentary' ? '活动' : 'Codex';
-      const body = renderMarkdown(text); article.append(label, body); list.append(article);
-    }
-    $('desktopHistory').replaceChildren(list);
-    if (!$('desktopHistory').childElementCount) $('desktopHistory').textContent = '暂无可显示的消息。';
-    $('desktopHistory').scrollTop = $('desktopHistory').scrollHeight;
-  } catch (error) { if (generation === desktopGeneration && dialog.dataset.thread === id) $('desktopHistory').textContent = `读取失败：${error instanceof Error ? error.message : error}`; }
-}
-function renderDesktopJobs(jobs: any[]): void {
-  const labels: Record<string, string> = { queued: '等待派发', submitting: '正在派发', submitted: '已派发', running: '执行中', waiting: '等待确认', completed: '已完成', failed: '失败', cancelled: '已取消', unknown: '待核实' };
-  const container = $('desktopJobs'); container.replaceChildren();
-  if (!jobs.length) { container.textContent = '还没有从当前 QQ 会话派发的任务。'; return; }
-  for (const job of jobs) {
-    const card = document.createElement('article'); card.className = 'desktop-job';
-    const title = document.createElement('strong'); title.textContent = `${job.title} · ${labels[job.status] || job.status}`;
-    const prompt = document.createElement('p'); prompt.className = 'notice'; prompt.textContent = job.prompt;
-    const detail = document.createElement('p'); detail.textContent = job.result || job.error || job.progress || '';
-    const buttons = document.createElement('div'); buttons.className = 'row';
-    const open = document.createElement('a'); open.textContent = '在 Codex 中打开'; open.href = `codex://threads/${encodeURIComponent(job.threadId)}`; buttons.append(open);
-    if (job.status === 'queued' || job.deliveryError) {
-      const button = document.createElement('button'); button.type = 'button'; button.textContent = job.deliveryError ? '重试回传 QQ' : '取消等待';
-      button.onclick = async () => { button.disabled = true; try { await desktopApi({ action: job.deliveryError ? 'retry_delivery' : 'cancel', job_id: job.id }); await refreshDesktopJobs(); }
-        catch (error) { $('desktopError').textContent = error instanceof Error ? error.message : String(error); } finally { button.disabled = false; } };
-      buttons.append(button);
-    }
-    card.append(title, prompt, detail);
-    if (job.deliveryError) { const error = document.createElement('p'); error.className = 'form-error'; error.textContent = `回传未完成：${job.deliveryError}`; card.append(error); }
-    else if (job.delivered) { const done = document.createElement('p'); done.className = 'notice'; done.textContent = '结果已回传 QQ'; card.append(done); }
-    card.append(buttons); container.append(card);
-  }
-}
-async function refreshDesktopJobs(): Promise<void> {
-  const dialog = $<HTMLDialogElement>('desktopSessionsDialog');
-  if (!dialog.open || desktopJobsLoading) return;
-  desktopJobsLoading = true; const generation = desktopGeneration;
-  try { const result = await desktopApi({ action: 'jobs' }); if (generation === desktopGeneration) renderDesktopJobs(result.jobs || []); }
-  catch (error) { if (generation === desktopGeneration) $('desktopError').textContent = error instanceof Error ? error.message : String(error); }
-  finally { desktopJobsLoading = false; }
-}
-async function loadDesktopThreads(more = false): Promise<void> {
-  const generation = desktopGeneration; const preferred = $('desktopSessionsDialog').dataset.thread;
-  const button = $<HTMLButtonElement>(more ? 'desktopMore' : 'desktopReload'); button.disabled = true;
-  $('desktopError').textContent = ''; $('desktopListStatus').textContent = '正在读取 Codex 会话…';
-  try {
-    const result = await desktopApi({ action: 'list', ...(more && desktopCursor ? { cursor: desktopCursor } : {}) });
-    if (generation !== desktopGeneration) return;
-    desktopThreads = [...new Map([...(more ? desktopThreads : []), ...(result.threads || [])].map(thread => [thread.id, thread])).values()];
-    desktopCursor = result.nextCursor;
-    const project = $<HTMLSelectElement>('desktopProject'); const selected = project.value;
-    project.replaceChildren(); const all = document.createElement('option'); all.value = ''; all.textContent = '全部项目'; project.append(all);
-    for (const path of [...new Set<string>(desktopThreads.map(thread => thread.cwd).filter(Boolean))]) {
-      const option = document.createElement('option'); option.value = path; option.textContent = path.split(/[\\/]/).filter(Boolean).at(-1) || path; option.title = path; project.append(option);
-    }
-    if ([...project.options].some(option => option.value === selected)) project.value = selected;
-    desktopOptions(preferred); renderDesktopJobs(result.jobs || []);
-  } catch (error) { if (generation === desktopGeneration) { $('desktopError').textContent = error instanceof Error ? error.message : String(error); $('desktopListStatus').textContent = '未能读取会话，可重试。'; } }
-  finally { button.disabled = false; }
-}
-async function openDesktopSessions(key: string): Promise<void> {
-  saveDesktopDraft(); desktopGeneration++;
-  const dialog = $<HTMLDialogElement>('desktopSessionsDialog');
-  if (dialog.dataset.session !== key) { delete dialog.dataset.thread; desktopThreads = []; desktopCursor = null; }
-  dialog.dataset.session = key;
-  const session = desktopSourceSession(); $('desktopSource').textContent = `发起与接收结果：${sessionTitle(session)}`;
-  $('desktopThreadList').replaceChildren(); $('desktopHistory').replaceChildren(); $('desktopJobs').replaceChildren();
-  $('desktopDispatchStatus').textContent = '';
-  if (!dialog.open) dialog.showModal();
-  $('desktopSearch').focus();
-  await loadDesktopThreads();
-}
-
 function renderContextUsage(session: any): void {
   const usage = session.contextUsage;
   const value = session.settings || session;
@@ -1016,7 +737,13 @@ function renderContextUsage(session: any): void {
     const used = Number(usage.usedTokens).toLocaleString('zh-CN');
     text = usage.windowTokens ? `上下文 ${used} / ${Number(usage.windowTokens).toLocaleString('zh-CN')} Tokens · ${Math.round(usage.usedTokens / usage.windowTokens * 100)}%` : `上下文 ${used} Tokens · 容量未提供`;
   } else if (usage?.stale) text = '上下文：等待重新统计';
-  $('chatContextUsage').textContent = text;
+  const percent = usage?.windowTokens && !usage.stale && usage.threadId === session.threadId
+    ? Math.round(100 * usage.usedTokens / usage.windowTokens) : undefined;
+  const context = $('chatContextUsage');
+  context.querySelector('span')!.textContent = percent == null ? '上下文' : `上下文 ${percent}%`;
+  context.setAttribute('aria-label', text);
+  $('usageAmount').textContent = text;
+  $('usageRing').style.strokeDasharray = `${Math.min(100, Math.max(0, percent || 0))} 100`;
   const length = settings.contextWindow > 0 ? `自定义长度 ${Number(settings.contextWindow).toLocaleString('zh-CN')} Tokens` : '长度跟随 Codex 模型配置';
   $('chatContextUsage').title = `依据模型最近一次输入与输出 Token 统计，非累计计费用量。压缩或修改长度后等待下一次回复更新。${length}。实际可用容量以模型返回为准。`;
   $('contextUsageDetails').textContent = `${text} · ${length} · 自动压缩由 Codex 管理`;
@@ -1052,7 +779,7 @@ async function contextAction(session: any, kind: string): Promise<void> {
     state = await api('session', { scope: session.scope, target_id: session.peerId, action: kind });
     contextRequests.delete(key);
     if (kind === 'reset') chatRecord(key).optimistic = chatRecord(key).optimistic.filter(item => !pending.has(item.id));
-    renderCollection(); await refresh(true);
+    renderCollection(); await refresh();
     const current = state.sessions.find((item: any) => sessionKey(item) === key);
     if (current) renderContextOperation(current);
   } catch (error) {
@@ -1062,10 +789,14 @@ async function contextAction(session: any, kind: string): Promise<void> {
 }
 
 function openSessionSettings(session: any): void {
+  if (!catalogReady) void catalog();
   if (!session) return;
   const key = sessionKey(session); const dialog = $<HTMLDialogElement>('sessionSettingsDialog');
   dialog.dataset.session = key;
-  $('sessionSettingsPeer').textContent = session.name ? `${session.name} · ${sessionIdentity(session)}` : sessionIdentity(session);
+  $('sessionSettingsPeer').textContent = sessionTitle(session);
+  $('sessionSettingsPeer').title = sessionIdentity(session);
+  dialog.querySelector<HTMLDetailsElement>('.session-settings-summary')!.open = false;
+  dialog.querySelector<HTMLElement>('.dialog-body')!.scrollTop = 0;
   const cached = sessionEditors.get(key);
   if (cached) {
     $('sessionSettingsBody').replaceChildren(cached); dialog.showModal(); renderChat(session); renderContextOperation(session); return;
@@ -1078,7 +809,6 @@ function openSessionSettings(session: any): void {
     followGlobal: !overrides, useCustomPrompt: value.prompt != null, prompt: value.prompt || '', contextWindow: value.contextWindow ?? state.config.contextWindow ?? 0,
     imageMode: value.imageMode || '' };
   const editor = document.createElement('div'); editor.className = 'session-settings';
-  const intro = document.createElement('p'); intro.className = 'notice'; intro.textContent = '对话与执行设置默认跟随全局。会话可单独选择生图方式。';
   const grid = document.createElement('div'); grid.className = 'fields';
   const note = document.createElement('p'); note.className = 'notice'; note.id = 'sessionSaveStatus'; note.textContent = '修改提示词或预设会开始新上下文，原线程历史保留。';
   const save = document.createElement('button'); save.id = 'saveSession'; save.className = 'primary'; save.textContent = '保存会话设置'; save.disabled = true;
@@ -1089,6 +819,7 @@ function openSessionSettings(session: any): void {
     grid.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>('[data-field]').forEach((input) => {
       input.disabled = input.dataset.field !== 'followGlobal' && (settings.followGlobal || (input.dataset.field === 'prompt' && !settings.useCustomPrompt));
     });
+    grid.dataset.inherited = String(settings.followGlobal);
     permissions?.refresh(settings.followGlobal);
   };
   const changed = () => {
@@ -1098,7 +829,7 @@ function openSessionSettings(session: any): void {
     save.disabled = Boolean(current?.busy || current?.queued || save.dataset.saving); note.textContent = current?.busy || current?.queued ? '修改已暂存，当前任务结束后可保存；关闭窗口不会丢失修改。' : '本会话有尚未保存的设置，关闭窗口后可继续编辑'; discard.disabled = Boolean(save.dataset.saving); syncDisabled();
   };
   const specs: Field[] = [
-    { path: 'followGlobal', label: '跟随全局设置', kind: 'boolean', wide: true },
+    { path: 'followGlobal', label: '跟随全局设置', kind: 'boolean', wide: true, help: '关闭后可单独调整模型、工作目录、权限和提示词。' },
     { path: 'modelProvider', label: '模型提供商', list: 'providers' }, { path: 'model', label: '模型', list: 'models' },
     { path: 'effort', label: '推理强度', kind: 'select', options: ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
     { path: 'preset', label: '预设', kind: 'select', options: ['', ...Object.keys(state.config.presets || {})] },
@@ -1170,7 +901,7 @@ function openSessionSettings(session: any): void {
   const progress = document.createElement('p'); progress.id = 'contextOperationStatus'; progress.className = 'context-operation'; progress.setAttribute('role', 'status');
   const help = document.createElement('p'); help.className = 'notice'; help.textContent = '自动压缩由 Codex 原生机制管理，无需设置开关或比例阈值。也可手动压缩历史，聊天记录仍然保留。重置上下文会中止当前任务，让下一条消息开始新会话，保留历史存档和会话设置。';
   management.append(progress, help);
-  editor.append(intro, grid, imageModeField, note, actions, management); $('sessionSettingsBody').replaceChildren(editor); dialog.showModal(); renderContextOperation(session);
+  editor.append(grid, imageModeField, note, actions, management); $('sessionSettingsBody').replaceChildren(editor); dialog.showModal(); renderContextOperation(session);
 }
 
 function openRenameSession(session: any): void {
@@ -1181,9 +912,15 @@ function openRenameSession(session: any): void {
   $<HTMLButtonElement>('saveSessionName').disabled = false; dialog.showModal(); input.focus(); input.select();
 }
 
-function refresh(fresh = false): Promise<void> {
-  if (refreshFlight) { refreshAgain ||= fresh; return refreshFlight; }
-  refreshFlight = (async () => { do { refreshAgain = false; await readStatus(); } while (refreshAgain); })()
+function refresh(kind: 'manual' | 'poll' = 'manual'): Promise<void> {
+  if (refreshFlight) { refreshAgain ||= kind === 'manual'; return refreshFlight; }
+  refreshFlight = (async () => {
+    do {
+      refreshAgain = false;
+      await readStatus(undefined, kind === 'poll' ? state?.revision : '');
+      kind = 'manual';
+    } while (refreshAgain);
+  })()
     .finally(() => { refreshFlight = undefined; });
   return refreshFlight;
 }
@@ -1196,24 +933,29 @@ function adoptSettings(config: any): void {
   updateChanges();
 }
 
-async function readStatus(discardAt?: number): Promise<boolean> {
+async function readStatus(discardAt?: number, knownRevision = ''): Promise<boolean> {
   try {
-    state = await api('status');
-    const latestConfig = structuredClone(state.config); delete latestConfig.credentialsConfigured;
-    if (!draft || discardAt === draftRevision || !dirty && JSON.stringify(draft) !== JSON.stringify(latestConfig)) adoptSettings(latestConfig);
-    else renderImageMode();
-    const gateway = state.connection;
-    const gatewayState = gateway?.state || (state.connected ? 'connected' : state.reconnecting ? 'resuming' : state.running ? 'connecting' : 'disconnected');
-    const gatewayLabel: Record<string, string> = { connected: 'QQ Bot 已连接', connecting: 'QQ Bot 连接中', resuming: 'QQ Bot 正在重新连接', disconnected: 'QQ Bot 离线' };
-    $('connectionStatus').textContent = gatewayLabel[gatewayState] || gatewayLabel.disconnected!;
-    $('connectionStatus').dataset.connected = String(Boolean(state.connected));
-    const phase = state.binding || { phase: 'idle' };
-    const phaseLabel: Record<string, string> = { idle: state.config.credentialsConfigured ? `已保存机器人 ${state.config.appId}` : '尚未绑定机器人', starting: '正在获取二维码…', waiting: '请用手机 QQ 扫码连接', expired: '二维码已过期，请刷新扫码', saving: '正在保存凭据…', bound: '已绑定并连接', failed: `绑定失败：${phase.reason}` };
-    const details = [phaseLabel[phase.phase] || phase.phase];
-    if (Number.isFinite(gateway?.heartbeatMs)) details.push(`心跳 ${gateway.heartbeatMs} ms`);
-    if (gateway?.reconnectAttempts) details.push(`重连 ${gateway.reconnectAttempts} 次`);
-    if (gateway?.reason) details.push(gateway.reason);
-    $('bindingStatus').textContent = details.join(' · ');
+    const next = await api('status', { knownRevision });
+    if (next.unchanged) {
+      if (state?.revision !== next.revision) { refreshAgain = true; return false; }
+      state.connection = next.connection;
+    } else {
+      state = next;
+      const latestConfig = structuredClone(state.config); delete latestConfig.credentialsConfigured;
+      if (!draft || discardAt === draftRevision || !dirty && JSON.stringify(draft) !== JSON.stringify(latestConfig)) adoptSettings(latestConfig);
+      else renderImageMode();
+    }
+    const phase = renderConnection(state);
+    if (state.error) $('error').textContent = state.error;
+    else if (connectionError && $('error').textContent === connectionError) $('error').textContent = '';
+    connectionError = state.error;
+    if (next.unchanged) {
+      if (view === 'sessions' && selectedSession) {
+        const session = state.sessions.find((item: any) => sessionKey(item) === selectedSession);
+        if (session) void loadConversation(session);
+      }
+      return true;
+    }
     const qrUrl: string = phase.qrUrl || '';
     if (qrUrl !== lastQr) {
       lastQr = qrUrl;
@@ -1223,9 +965,18 @@ async function readStatus(discardAt?: number): Promise<boolean> {
     $('archiveLocation').textContent = state.storageDirectory || '';
     refreshLiveUi(state);
     if ($<HTMLDialogElement>('directMessageDialog').open) updateDirectSend();
-    if (state.error) $('error').textContent = state.error;
-    else if (connectionError && $('error').textContent === connectionError) $('error').textContent = '';
-    connectionError = state.error;
+    if (initialSelection && view === 'sessions') {
+      initialSelection = false;
+      if (!compactLayout.matches && state.sessions.length) {
+        let lastKey: string | null = null;
+        try { lastKey = localStorage.getItem(lastSessionKey()); } catch { /* Use the most recent conversation. */ }
+        const last = state.sessions.find((item: any) => sessionKey(item) === lastKey)
+          || state.sessions.find((item: any) => item.busy)
+          || [...state.sessions].sort((a, b) => (b.lastActive || 0) - (a.lastActive || 0))[0];
+        selectedSession = sessionKey(last);
+      }
+      showDetail(selectedSession ? 'sessions' : undefined);
+    }
     renderPeers(); updateHeader(); renderCollection();
     return true;
   } catch (error) {
@@ -1243,6 +994,7 @@ async function account(): Promise<void> {
   showFeedback($('accountStatus'), '正在读取登录状态…', 'pending');
   try {
     const value = await api('account');
+    accountReady = true;
     showFeedback($('accountStatus'), value.authenticated ? `已登录 · ${value.type}${value.plan ? ' · ' + value.plan : ''}`
       : 'Codex 尚未登录，或当前提供商使用独立凭据。', value.authenticated ? 'success' : 'info');
   } catch (error) { showFeedback($('accountStatus'), `无法读取 Codex：${error instanceof Error ? error.message : error}`, 'error'); }
@@ -1256,6 +1008,7 @@ async function catalog(): Promise<void> {
   showFeedback($('catalogInfo'), '正在读取模型与技能…', 'pending');
   try {
     const [models, catalog] = await Promise.all([api('models'), api('catalog')]);
+    catalogReady = true;
     for (const [id, values] of [['models', models.data.map((item: any) => item.model || item.id)], ['providers', catalog.providers.map((item: any) => item.id)]] as Array<[string, string[]]>) {
       $(id).replaceChildren(...values.map((value) => { const option = document.createElement('option'); option.value = value; return option; }));
     }
@@ -1264,7 +1017,49 @@ async function catalog(): Promise<void> {
   finally { control.disabled = false; control.textContent = '刷新可用模型与技能'; control.setAttribute('aria-busy', 'false'); }
 }
 
+function bindNavigation(): void {
+  let hideFeedback: number | undefined;
+  const feedback = $('feedback');
+  new MutationObserver(() => {
+    window.clearTimeout(hideFeedback);
+    if (feedback.textContent && feedback.dataset.feedback === 'success' && !exited) {
+      hideFeedback = window.setTimeout(() => showFeedback(feedback, ''), 3500);
+    }
+  }).observe(feedback, { childList: true, attributes: true, attributeFilter: ['data-feedback'] });
+  const modules: Record<string, Icon> = { connection: 'connection', access: 'access', models: 'models',
+    prompts: 'chat', media: 'image', live: 'live', runtime: 'sliders' };
+  document.querySelectorAll<HTMLElement>('[data-tab]').forEach(button => {
+    button.insertAdjacentHTML('afterbegin', icon(modules[button.dataset.tab!]!));
+    button.title = button.querySelector('small')?.textContent || '';
+  });
+  document.querySelectorAll<HTMLElement>('[data-view-button]').forEach(button =>
+    button.insertAdjacentHTML('afterbegin', icon(button.dataset.viewButton === 'sessions' ? 'chat' : 'gear')));
+  $('emptySymbol').innerHTML = icon('chat');
+  $('manageBot').querySelector('.bot-symbol')!.insertAdjacentHTML('afterbegin', icon('robot'));
+  $('manageBot').insertAdjacentHTML('beforeend', icon('more'));
+  $('toggleBotGroup').insertAdjacentHTML('afterbegin', icon('down'));
+  $('backToList').innerHTML = icon('back');
+  const toggle = $('toggleSidebar');
+  toggle.innerHTML = icon('sidebar');
+  const sidebar = (visible: boolean) => {
+    document.body.dataset.sidebarHidden = String(!visible);
+    toggle.setAttribute('aria-expanded', String(visible));
+    toggle.title = visible ? '收起侧栏' : '展开侧栏';
+    toggle.setAttribute('aria-label', toggle.title);
+  };
+  toggle.onclick = () => sidebar(document.body.dataset.sidebarHidden === 'true');
+  document.addEventListener('keydown', event => {
+    if (event.isComposing || !state || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k' || document.querySelector('dialog[open]')) return;
+    event.preventDefault();
+    if (compactLayout.matches) $('backToList').click();
+    sidebar(true);
+    $('listSearch').focus();
+    $<HTMLInputElement>('listSearch').select();
+  });
+}
+
 function bindEvents(): void {
+  bindNavigation();
   const host = app;
   bindLiveUi(api, () => state, host && (async ({ blob, base64, name }) => {
     // The desktop host saves a structured-cloned Blob; the embedded resource is the MCP format.
@@ -1275,37 +1070,6 @@ function bindEvents(): void {
     const result = await host.downloadFile(params);
     if (result.isError) throw new Error('下载未完成，请重试。');
   }));
-  const desktopDialog = $<HTMLDialogElement>('desktopSessionsDialog');
-  const desktopPrompt = $<HTMLTextAreaElement>('desktopPrompt');
-  const desktopSend = $<HTMLButtonElement>('desktopDispatch');
-  $('closeDesktopSessions').onclick = () => desktopDialog.close();
-  desktopDialog.oncancel = event => { if (desktopSend.dataset.sending) event.preventDefault(); };
-  desktopDialog.onclose = () => { saveDesktopDraft(); desktopGeneration++; };
-  $('desktopSearch').oninput = () => desktopOptions(desktopDialog.dataset.thread);
-  $('desktopProject').onchange = () => desktopOptions(desktopDialog.dataset.thread);
-  $('desktopThreadList').onchange = () => { void selectDesktopThread(); };
-  $('desktopReload').onclick = () => { void loadDesktopThreads(); };
-  $('desktopMore').onclick = () => { void loadDesktopThreads(true); };
-  $('desktopRefreshJobs').onclick = () => { void refreshDesktopJobs(); };
-  desktopPrompt.oninput = () => { saveDesktopDraft(); updateDesktopSend(); };
-  desktopPrompt.onkeydown = event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); if (!desktopSend.disabled) $<HTMLFormElement>('desktopTaskForm').requestSubmit(); } };
-  $('desktopTaskForm').onsubmit = async event => {
-    event.preventDefault(); if (desktopSend.dataset.sending || desktopSend.disabled) return;
-    const threadId = desktopDialog.dataset.thread!; const prompt = desktopPrompt.value.trim(); const generation = desktopGeneration;
-    desktopSend.dataset.sending = 'true'; desktopSend.textContent = '派发中…'; updateDesktopSend();
-    const controls = ['closeDesktopSessions', 'desktopThreadList', 'desktopProject', 'desktopSearch', 'desktopPrompt', 'desktopNotify', 'desktopReload', 'desktopMore'];
-    for (const id of controls) $<HTMLInputElement | HTMLButtonElement>(id).disabled = true;
-    $('desktopError').textContent = ''; $('desktopDispatchStatus').textContent = '正在提交任务…';
-    try {
-      const job = await desktopApi({ action: 'dispatch', thread_id: threadId, prompt, notify_qq: $<HTMLInputElement>('desktopNotify').checked });
-      if (generation === desktopGeneration) {
-        desktopPrompt.value = ''; desktopDrafts.delete(`${desktopDialog.dataset.session}:${threadId}`);
-        $('desktopDispatchStatus').textContent = job.status === 'queued' ? '已加入队列，目标空闲后派发。' : job.status === 'unknown' ? '派发结果待核实，请查看下方任务状态。' : '任务已派发，可在下方查看进度。';
-        await refreshDesktopJobs();
-      }
-    } catch (error) { $('desktopError').textContent = error instanceof Error ? error.message : String(error); $('desktopDispatchStatus').textContent = '任务未能提交，内容已保留。'; }
-    finally { delete desktopSend.dataset.sending; desktopSend.textContent = '派发任务'; for (const id of controls) $<HTMLInputElement | HTMLButtonElement>(id).disabled = false; updateDesktopSend(); }
-  };
   document.addEventListener('click', event => { if (!(event.target as HTMLElement).closest('.permission-picker')) closePermissionMenus(); });
   window.addEventListener('resize', closePermissionMenus);
   const directDialog = $<HTMLDialogElement>('directMessageDialog');
@@ -1387,11 +1151,11 @@ function bindEvents(): void {
         } catch (error) { entry.status = '发送失败，可重试'; throw new Error(`${entry.file.name}：${error instanceof Error ? error.message : error}`); }
       }
       directFileDrafts.delete(draftKey); directDialog.close();
-      $('feedback').textContent = `已通过 QQ Bot 发送至 ${sessionTitle(session)}${files.length ? `，共 ${files.length} 个文件` : ''}`; await refresh();
+      showFeedback($('feedback'), `已通过 QQ Bot 发送至 ${sessionTitle(session)}${files.length ? `，共 ${files.length} 个文件` : ''}`, 'success'); await refresh();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       $('directMessageProgress').textContent = sent ? `已有 ${sent} 项发送成功，重试时仅发送未成功的内容。` : '';
-      $('directMessageError').textContent = message; $('feedback').textContent = `直接发送失败：${message}`; await refresh();
+      $('directMessageError').textContent = message; await refresh();
     } finally {
       directSending = false; directTarget.disabled = false; directText.disabled = false; directSend.textContent = '发送到 QQ';
       directMentions.setSending(false);
@@ -1436,10 +1200,10 @@ function bindEvents(): void {
     }
     renderCollection();
   };
-  const openRobot = () => { selectedRobot = true; selectedSession = undefined; showDetail('connection'); renderCollection(); $('detailContent').scrollTop = 0; };
-  $('manageBot').onclick = openRobot;
+  const openRobot = () => selectSetting('connection');
+  $('manageBot').onclick = $('emptyAction').onclick = openRobot;
   $('backToList').onclick = () => {
-    if (view === 'sessions') { selectedRobot = false; selectedSession = undefined; } else selectedSetting = undefined;
+    if (view === 'sessions') selectedSession = undefined; else selectedSetting = undefined;
     showDetail(); renderCollection();
     document.querySelectorAll<HTMLButtonElement>('#settingsNavigation [data-tab]').forEach((button) => button.setAttribute('aria-selected', 'false'));
   };
@@ -1544,7 +1308,11 @@ async function main(): Promise<void> {
     await app.connect();
     const theme = app.getHostContext()?.theme; if (theme) document.body.dataset.theme = theme;
   } else history.replaceState(null, '', location.pathname);
-  bindEvents(); await refresh(); void account(); void catalog();
-  setInterval(() => { if (!exited && document.visibilityState !== 'hidden' && !busy && !readingSettings) { void refresh(); void refreshDesktopJobs(); } }, 3000);
+  bindEvents(); await refresh();
+  const poll = () => {
+    if (!exited && document.visibilityState !== 'hidden' && !busy && !readingSettings) { void refresh('poll'); void refreshDesktopJobs(); }
+  };
+  document.addEventListener('visibilitychange', poll);
+  setInterval(poll, 3000);
 }
 void main().catch((error) => { $('error').textContent = error.message; });

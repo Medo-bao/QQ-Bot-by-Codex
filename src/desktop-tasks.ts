@@ -5,12 +5,21 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { writeJson } from './config.ts';
+import { DesktopOrigin } from './desktop-origin.ts';
 import { DesktopAppClient } from './desktop-app-client.ts';
 import { openRolloutStream, resolveRollout } from './rollout.ts';
 import type { Logger, ReplyTarget } from './types.ts';
 
+interface LocalProject {
+  projectId: string; label: string; path: string;
+}
+
+function taskPrompt(job: DesktopJob): string {
+  return `QQ Bot 任务 #${job.id}\n以下是用户通过 QQ Bot 下达的任务，请在当前会话中执行，沿用本会话的设置。\n为确保结果匹配正确任务，请在首次进度和最终回复中各用单独一行原样写出上面的任务标识。无需调用其他会话或 QQ 发送工具，${job.notify ? '插件会自动回传结果' : '结果仅在任务记录中显示'}。\n\n${job.prompt}`;
+}
+
 interface DesktopJob {
-  id: string; threadId: string; title: string; cwd: string; prompt: string; target: ReplyTarget;
+  id: string; threadId: string; title: string; cwd: string; prompt: string; target: ReplyTarget; projectId?: string;
   status: 'queued' | 'submitting' | 'submitted' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' | 'unknown';
   createdAt: number; updatedAt: number; baselineTurnId?: string; turnId?: string;
   progress?: string; result?: string; error?: string; notify: boolean; delivered?: boolean; deliveryError?: string;
@@ -20,6 +29,7 @@ const sourceKey = (target: ReplyTarget) => `${target.scope}:${target.targetId}`;
 const oversizedHistory = (error: unknown) => error instanceof Error && error.message.startsWith('Thread history exceeds the read size limit.');
 
 export class DesktopTasks {
+  private readonly origin: DesktopOrigin;
   private client = new DesktopAppClient();
   private attachment = `${process.env.CODEX_APP_TOOLS_PIPE_PATH || ''}\0${process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID || ''}`;
   private jobs: DesktopJob[];
@@ -32,10 +42,15 @@ export class DesktopTasks {
   private readonly checkedRollouts = new Map<string, string>();
   constructor(directory: string, private readonly logger: Logger,
     private readonly notify: (target: ReplyTarget, text: string) => Promise<unknown>, private readonly enabled: () => boolean,
-    private readonly canNotify: () => boolean = () => true) {
+    private readonly canNotify: () => boolean = () => true,
+    command: () => string = () => 'codex') {
+    this.origin = new DesktopOrigin(directory, logger, command);
     this.path = join(directory, 'desktop-jobs.json');
     this.jobs = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : [];
-    for (const job of this.jobs) if (job.status === 'submitting') { job.status = 'unknown'; job.error = '后台在派发期间关闭，结果尚未确认，请查看目标会话后再决定是否重发。'; }
+    for (const job of this.jobs) if (job.status === 'submitting') {
+      job.status = 'unknown';
+      job.error = job.projectId ? '创建期间后台已关闭，请在 Codex 中核实是否已创建会话。' : '后台在派发期间关闭，结果尚未确认，请查看目标会话后再决定是否重发。';
+    }
     this.schedule();
   }
   get available(): boolean { return this.client.available; }
@@ -64,7 +79,7 @@ export class DesktopTasks {
   listJobs(target: ReplyTarget) { return this.jobs.filter(job => sourceKey(job.target) === sourceKey(target)).map(job => ({ ...job, target: undefined, ...(this.monitorError && !terminal(job) ? { progress: this.monitorError } : {}) })).slice(-30).reverse(); }
   async list(target: ReplyTarget, query = '', cursor?: string): Promise<unknown> {
     const result = await this.client.call('list_threads', { mode: 'history', source: 'codex', hostId: 'local', limit: 50, ...(cursor ? { cursor } : {}) });
-    const threads = (result.threads || []).filter((thread: any) => thread.id !== this.client.callerThreadId);
+    const threads = (result.threads || []).filter((thread: any) => thread.id !== this.client.callerThreadId && thread.id !== this.origin.threadId);
     const search = query.trim().toLowerCase();
     return { available: true, threads: threads.filter((thread: any) => !search || `${thread.title} ${thread.cwd}`.toLowerCase().includes(search)),
       nextCursor: result.nextCursor || null, jobs: this.listJobs(target) };
@@ -72,8 +87,64 @@ export class DesktopTasks {
   async read(threadId: string, cursor?: string): Promise<any> {
     return this.readPage(threadId, cursor, 8, 2500);
   }
+  private async projects(query = ''): Promise<LocalProject[]> {
+    const result = await this.client.call('list_projects', {});
+    if (!Array.isArray(result.projects)) throw new Error('无法读取 Codex 本机项目列表。');
+    const search = query.trim().toLowerCase();
+    const projects: LocalProject[] = [];
+    for (const item of result.projects) {
+      if (item?.hostId !== 'local' || item.projectKind !== 'local' ||
+          typeof item.projectId !== 'string' || !item.projectId || typeof item.path !== 'string' || !item.path) continue;
+      const label = typeof item.label === 'string' && item.label.trim() ? item.label : item.path;
+      if (!search || (label + ' ' + item.path).toLowerCase().includes(search)) {
+        projects.push({ projectId: item.projectId, label, path: item.path });
+      }
+    }
+    return projects;
+  }
+  private async create(target: ReplyTarget, params: Record<string, any>): Promise<Omit<DesktopJob, 'target'>> {
+    if (params.thread_id !== undefined || typeof params.project_id !== 'string' || !params.project_id) throw new Error('新建会话需要选择一个本机项目。');
+    if (typeof params.prompt !== 'string' || !params.prompt.trim() || params.prompt.length > 32000) throw new Error('请填写首条任务，最多 32000 字符。');
+    if (params.title !== undefined && (typeof params.title !== 'string' || params.title.length > 120)) throw new Error('会话标题最多 120 字符。');
+    if (params.notify_qq !== undefined && typeof params.notify_qq !== 'boolean') throw new Error('回传选项必须为布尔值。');
+    // Recheck membership at submission. Only the desktop app resolves project IDs to workspaces.
+    const project = (await this.projects()).find(item => item.projectId === params.project_id);
+    if (!project) throw new Error('该本机项目已不可用，请刷新项目列表后重新选择。');
+    const caller = await this.origin.caller(this.client);
+    if (this.closed || !this.enabled()) throw new Error('桌面会话调度已关闭。');
+    const title = params.title?.trim();
+    const job: DesktopJob = { id: randomUUID(), threadId: '', projectId: project.projectId, cwd: project.path,
+      title: title || project.label, target, prompt: params.prompt.trim(), notify: params.notify_qq !== false,
+      status: 'submitting', progress: '正在创建本机会话…', createdAt: Date.now(), updatedAt: Date.now() };
+    this.jobs.push(job); this.save();
+    try {
+      // Creation submits the first prompt. Never enqueue a second send_message_to_thread.
+      const result = await this.client.call('create_thread', {
+        target: { type: 'project', projectId: project.projectId, environment: { type: 'local' } },
+        ...(title ? { title } : {}), prompt: taskPrompt(job),
+      }, caller);
+      const threadId = result?.threadId || result?.thread?.id || result?.id;
+      if (typeof threadId !== 'string' || !threadId.trim() || threadId === caller.threadId || threadId === this.client.callerThreadId ||
+          (result.hostId && result.hostId !== 'local') || (result.thread?.hostId && result.thread.hostId !== 'local')) {
+        throw new Error('未返回有效的本机会话编号。');
+      }
+      job.threadId = threadId;
+      const actualTitle = result.title || result.thread?.title;
+      if (typeof actualTitle === 'string' && actualTitle.trim()) job.title = actualTitle;
+      job.status = 'submitted';
+      job.progress = '已新建本机会话并提交首条任务。';
+    } catch (error) {
+      job.status = 'unknown';
+      job.progress = undefined;
+      job.error = '创建结果未确认，请先在 Codex 中核实，避免重复创建。' + (error instanceof Error ? error.message : String(error));
+    }
+    job.updatedAt = Date.now();
+    this.save(); this.schedule();
+    const { target: _target, ...receipt } = job;
+    return receipt;
+  }
   async dispatch(target: ReplyTarget, threadId: string, prompt: string, notify = true): Promise<Omit<DesktopJob, 'target'>> {
-    if (threadId === this.client.callerThreadId) throw new Error('请选择其他桌面会话，不能向当前控制会话派发任务。');
+    if (threadId === this.client.callerThreadId || threadId === this.origin.threadId) throw new Error('请选择其他桌面会话，不能向当前控制会话派发任务。');
     const history = await this.read(threadId);
     if (history.thread?.kind !== 'codex') throw new Error('只能调度已有的 Codex 会话。');
     const job: DesktopJob = { id: randomUUID(), threadId, title: history.thread.title, cwd: history.thread.cwd || '', prompt, target,
@@ -83,6 +154,8 @@ export class DesktopTasks {
     const { target: _target, ...result } = job; return result;
   }
   async action(target: ReplyTarget, params: Record<string, any>): Promise<any> {
+    if (params.action === 'projects') return { projects: await this.projects(params.query) };
+    if (params.action === 'create') return this.create(target, params);
     if (params.action === 'list') return this.list(target, params.query, params.cursor);
     if (params.action === 'read') {
       if (typeof params.thread_id !== 'string' || !params.thread_id) throw new Error('请选择桌面会话。');
@@ -187,7 +260,7 @@ export class DesktopTasks {
     if (this.polling || this.closed || !this.enabled() || !this.available) return;
     this.polling = true;
     try {
-      const pending = this.jobs.filter(job => !terminal(job));
+      const pending = this.jobs.filter(job => job.threadId && !terminal(job));
       const allTargets = [...new Set(pending.map(job => job.threadId))];
       const offset = this.pollOffset % (allTargets.length || 1);
       const targets = [...allTargets.slice(offset), ...allTargets.slice(0, offset)].slice(0, 8);
@@ -211,9 +284,14 @@ export class DesktopTasks {
           const latest = history.turns?.[0]; job.updatedAt = Date.now();
           if (job.status === 'queued') {
             if (latest?.status === 'inProgress' || jobs.some(other => other !== job && other.threadId === job.threadId && ['submitting', 'submitted', 'running', 'waiting'].includes(other.status))) { job.progress = '目标会话正在工作，等待空闲后派发。'; continue; }
+            const caller = await this.origin.caller(this.client);
+            if (job.status !== 'queued' || this.closed || !this.enabled()) continue;
+            if (job.threadId === caller.threadId || job.threadId === this.client.callerThreadId) {
+              job.status = 'cancelled'; job.error = '不能向控制会话派发任务。'; this.save(); continue;
+            }
             job.baselineTurnId = latest?.id; job.status = 'submitting'; job.progress = '正在派发到桌面会话…'; this.save();
             try {
-              await this.client.call('send_message_to_thread', { threadId: job.threadId, hostId: 'local', prompt: `QQ Bot 任务 #${job.id}\n以下是用户通过 QQ Bot 下达的任务，请在当前会话中继续执行，沿用本会话的设置。\n为确保结果回传给正确任务，请在首次进度和最终回复中各用单独一行原样写出上面的任务标识；无需调用其他会话或 QQ 发送工具，插件会自动回传结果。\n\n${job.prompt}` });
+              await this.client.call('send_message_to_thread', { threadId: job.threadId, hostId: 'local', prompt: taskPrompt(job) }, caller);
               job.status = 'submitted'; job.progress = '已交给原会话，等待开始执行。';
             } catch (error) { job.status = 'unknown'; job.error = `派发结果未确认，请查看目标会话后再决定是否重发：${error instanceof Error ? error.message : error}`; }
             this.save(); continue;

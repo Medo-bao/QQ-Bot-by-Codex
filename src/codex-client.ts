@@ -10,6 +10,8 @@ import { botCodexHome } from './codex-home.ts';
 import { contextUsage, type ContextUsage } from './context-usage.ts';
 import { openRolloutStream, resolveRollout } from './rollout.ts';
 import { refreshThreadTools, type ThreadToolSpec } from './thread-tool-cache.ts';
+import { openResponsesTransport, usesDefaultChatGPT } from './responses-transport.ts';
+import { ModelNetworkHealth } from './network-health.ts';
 
 export interface RpcMessage {
   id?: number | string;
@@ -61,8 +63,8 @@ export class CodexClient {
   private runtimeHome?: string;
   private defaultModelProvider = 'openai';
 
-  constructor(private readonly config: Pick<BotConfig, 'codexCommand' | 'codexArgs' | 'cwd' | 'responsesTransport'>,
-    private readonly logger: Logger, private readonly startupProvider?: string) {}
+  constructor(private readonly config: Pick<BotConfig, 'codexCommand' | 'codexArgs' | 'cwd' | 'responsesTransport' | 'reduceHistoryMedia'> & { desktopHome?: string },
+    private readonly logger: Logger, private readonly startupProvider?: string, readonly network = new ModelNetworkHealth()) {}
 
   generatedImageDirectory(threadId: string): string | undefined {
     return this.runtimeHome ? join(this.runtimeHome, 'generated_images', threadId) : undefined;
@@ -114,23 +116,36 @@ export class CodexClient {
 
   private async initialize(): Promise<void> {
     const executable = codexExecutable(this.config.codexCommand);
-    this.runtimeHome = botCodexHome();
+    this.runtimeHome = this.config.desktopHome || botCodexHome();
+    const transport = this.startupProvider === openAIHttpProvider && this.config.responsesTransport === 'http' &&
+      this.config.reduceHistoryMedia && usesDefaultChatGPT(this.runtimeHome, this.config.codexArgs)
+      ? await openResponsesTransport(this.logger, undefined, this.network).catch(() => {
+        this.logger.warn('精简历史媒体的本机连接未启动，本次沿用原连接。');
+        return undefined;
+      }) : undefined;
+    const endpoint = transport ? `,base_url=${JSON.stringify(transport.url)}` : '';
+    const env = { ...process.env, CODEX_HOME: this.runtimeHome, QQBOT_BRIDGE_CHILD: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+    if (transport) {
+      const bypass = [process.env.NO_PROXY || process.env.no_proxy, '127.0.0.1'].filter(Boolean).join(',');
+      Object.assign(env, { NO_PROXY: bypass, no_proxy: bypass });
+    }
     // Plugin MCP discovery happens at server startup, before per-thread config applies.
-    const child = spawn(executable.command, [...executable.prefix, 'app-server', ...this.config.codexArgs,
+    const args = [...executable.prefix, 'app-server', ...this.config.codexArgs,
       ...(this.config.responsesTransport !== 'auto' || this.startupProvider === openAIHttpProvider
-        ? ['-c', `model_providers.${openAIHttpProvider}={name="OpenAI",wire_api="responses",requires_openai_auth=true,supports_websockets=false}`] : []),
+        ? ['-c', `model_providers.${openAIHttpProvider}={name="OpenAI",wire_api="responses",requires_openai_auth=true,supports_websockets=false${endpoint}}`] : []),
       ...(this.startupProvider ? ['-c', `model_provider=${JSON.stringify(this.startupProvider)}`] : []),
       '-c', 'plugins.codex-qqbot@qqbot-local.enabled=false',
       '-c', 'notify=[]',
       '-c', 'shell_environment_policy.set.PYTHONUTF8="1"',
       '-c', 'shell_environment_policy.set.PYTHONIOENCODING="utf-8"',
       '-c', 'developer_instructions=""', '-c', 'project_doc_max_bytes=0', '-c', 'personality="none"',
-      '-c', 'memories.use_memories=false', '-c', 'memories.generate_memories=false'], {
-      cwd: this.config.cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: { ...process.env, CODEX_HOME: this.runtimeHome, QQBOT_BRIDGE_CHILD: '1', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
-    });
+      '-c', 'memories.use_memories=false', '-c', 'memories.generate_memories=false'];
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      if (this.closing) throw new Error('Codex App Server 已关闭。');
+      child = spawn(executable.command, args, { cwd: this.config.cwd, stdio: 'pipe', windowsHide: true, env });
+    } catch (error) { transport?.close(); throw error; }
+    if (transport) child.once('close', transport.close);
     this.child = child;
     const lines = createInterface({ input: child.stdout });
     lines.on('line', (line) => {
@@ -191,7 +206,7 @@ export class CodexClient {
     if (provider === this.defaultModelProvider) return this;
     let connection = this.providerConnections.get(provider);
     if (!connection) {
-      const client = new CodexClient(this.config, this.logger, provider);
+      const client = new CodexClient(this.config, this.logger, provider, this.network);
       client.requestHandler = (message) => this.handleRequest(message);
       client.onNotification((message) => this.emitNotification(message));
       client.onExit((error) => this.emitExit(error, client));

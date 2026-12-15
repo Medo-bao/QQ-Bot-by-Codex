@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { EnvHttpProxyAgent } from 'undici';
 import type { BotConfig } from './config.ts';
 import { fileSendModes, type FileSendMode, type RawAttachment } from './types.ts';
 import { z } from 'zod';
@@ -36,6 +37,18 @@ export type CodexInput = { type: 'text'; text: string } | { type: 'localImage'; 
 
 const transientDownloadCodes = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET']);
 
+let downloadAgent: EnvHttpProxyAgent | undefined;
+
+function downloadDispatcher() {
+  const httpProxy = process.env.http_proxy || process.env.HTTP_PROXY || process.env.all_proxy || process.env.ALL_PROXY;
+  const httpsProxy = process.env.https_proxy || process.env.HTTPS_PROXY || httpProxy;
+  if (!httpProxy && !httpsProxy) return;
+  const excluded = (process.env.no_proxy || process.env.NO_PROXY || '').trim();
+  const noProxy = excluded === '*' ? '*' : [excluded, 'localhost', '127.0.0.1', '[::1]'].filter(Boolean).join(',');
+  try { return downloadAgent ??= new EnvHttpProxyAgent({ httpProxy, httpsProxy, noProxy }); }
+  catch { throw new Error('下载代理配置无效，请检查 HTTP_PROXY、HTTPS_PROXY 和 ALL_PROXY。'); }
+}
+
 function downloadCauses(error: unknown): Array<{ message?: string; code?: string }> {
   const outer = error as Error & { code?: string; cause?: Error & { code?: string; errors?: Error[] } };
   return [outer, outer?.cause, ...(outer?.cause?.errors || [])].filter((value): value is Error & { code?: string } => Boolean(value && typeof value === 'object'));
@@ -50,8 +63,9 @@ async function downloadResponse(url: URL): Promise<Response> {
   // GET is safe to retry before any response/file exists. Both attempts share
   // the original deadline, rather than extending an already slow QQ task.
   const signal = AbortSignal.timeout(60000);
+  const options = { signal, dispatcher: downloadDispatcher() };
   for (let attempt = 0; ; attempt++) {
-    try { return await fetch(url, { signal }); }
+    try { return await fetch(url, options); }
     catch (error) {
       if (attempt === 0 && !signal.aborted && downloadCauses(error).some(cause => transientDownloadCodes.has(cause.code || ''))) {
         await new Promise(resolve => setTimeout(resolve, 300));

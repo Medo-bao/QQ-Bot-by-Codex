@@ -11,7 +11,7 @@ export function showModuleBadge(module: string, text: string, tone: FeedbackTone
   if (!badge) {
     badge = document.createElement('span');
     badge.className = 'settings-module-state';
-    button.firstElementChild?.after(badge);
+    button.append(badge);
   }
   badge.hidden = !text;
   showFeedback(badge, text, tone);

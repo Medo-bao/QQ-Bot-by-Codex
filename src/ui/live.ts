@@ -108,7 +108,8 @@ export function refreshLiveUi(state: any): void {
   generate.textContent = active ? '正在处理…' : sending ? '生成并发送' : '生成语音';
   generate.setAttribute('aria-busy', String(active));
   const owner = `${state.config.appId}:${destination.value}`;
-  if (!active && readOwner !== owner && resumeLatest) { readOwner = owner; void resumeLatest(); }
+  // Restoring a finished job can also fetch its entire WAV preview.
+  if (!$('tab-live').hidden && !active && readOwner !== owner && resumeLatest) { readOwner = owner; void resumeLatest(); }
 }
 
 export function bindLiveUi(api: Api, state: () => any, downloadWithHost?: DownloadAudio): void {

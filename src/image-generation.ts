@@ -1,3 +1,4 @@
+import { connectFailureCodes, transportCodes } from './network-health.ts';
 import { readFileSync } from 'node:fs';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -48,18 +49,6 @@ export function imageApiCredential(keyFile: string): { key?: string; source: 'fi
 
 const referenceTypes: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp' };
 let imageProxyAgent: EnvHttpProxyAgent | undefined;
-
-const connectFailureCodes = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'ENETUNREACH', 'EHOSTUNREACH']);
-
-function transportCodes(error: unknown): string[] {
-  const cause = error instanceof Error && !('code' in error) ? error.cause ?? error : error;
-  const failures: unknown[] = cause instanceof AggregateError && cause.errors.length ? [...cause.errors] : [cause];
-  if (cause instanceof AggregateError && 'code' in cause) failures.push(cause);
-  return failures.map(failure => {
-    const code = (failure as NodeJS.ErrnoException | null)?.code;
-    return typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : '';
-  });
-}
 
 function codeDetail(codes: string[]): string {
   const known = [...new Set(codes.filter(Boolean))];

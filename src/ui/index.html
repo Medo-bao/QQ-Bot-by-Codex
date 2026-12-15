@@ -7,16 +7,15 @@
 <button data-view-button="sessions" role="tab" aria-selected="true">会话</button>
 <button data-view-button="settings" role="tab" aria-selected="false">设置</button>
 </nav>
-<button id="headerAction" class="primary"><span aria-hidden="true">＋</span> 绑定机器人</button>
+<button id="headerAction" class="tool-button" aria-label="刷新"></button>
 </header>
 <div class="workspace">
 <aside class="collection-pane" aria-label="机器人与会话">
-<label class="search-field"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="8.5" cy="8.5" r="6" stroke="currentColor" stroke-width="1.4"/><path d="m13 13 4 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg><input id="listSearch" type="search" placeholder="搜索机器人或会话" aria-label="搜索机器人或会话" title="Enter 打开首个结果 · ↑/↓ 选择 · Esc 清空"></label>
+<label class="search-field"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="8.5" cy="8.5" r="6" stroke="currentColor" stroke-width="1.4"/><path d="m13 13 4 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg><input id="listSearch" type="search" placeholder="搜索会话" aria-label="搜索会话" title="Enter 打开首个结果 · ↑/↓ 选择 · Esc 清空"><kbd>Ctrl K</kbd></label>
 <div class="collection-scroll"><div id="botList" class="robot-groups">
 <section id="botGroup" class="robot-group" aria-label="QQ Bot">
 <div class="robot-group-header">
-<button id="toggleBotGroup" class="robot-group-toggle" aria-expanded="true" aria-controls="sessionList"><svg class="group-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 6.25 3.5 3.5 3.5-3.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="group-folder" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M2.5 6.5V5a1.5 1.5 0 0 1 1.5-1.5h4l2 2H16A1.5 1.5 0 0 1 17.5 7v.5M3 7.5h14.25a.75.75 0 0 1 .72.96l-1.65 5.68A2 2 0 0 1 14.4 15.5H4.5A2 2 0 0 1 2.5 14V8a.5.5 0 0 1 .5-.5Z" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="group-name">QQ Bot</span><span id="botGroupStatus" class="group-status" aria-hidden="true"></span><span id="botSessionCount" class="group-count">0</span></button>
-<button id="manageBot" class="group-settings-button" aria-label="QQ Bot 机器人设置" title="机器人设置"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="1" fill="currentColor"/><circle cx="4" cy="10" r="1" fill="currentColor"/><circle cx="16" cy="10" r="1" fill="currentColor"/></svg></button>
+<button id="toggleBotGroup" class="robot-group-toggle" aria-expanded="true" aria-controls="sessionList"><span class="group-name">全部会话</span><span id="botSessionCount" class="group-count">0</span></button>
 </div><div id="sessionList" class="collection-list robot-sessions"></div>
 </section><p id="noMatchingSessions" class="list-empty" hidden>没有匹配的机器人或会话</p></div>
 <nav id="settingsNavigation" class="settings-navigation" aria-label="设置分类" hidden>
@@ -28,14 +27,25 @@
 <button data-tab="live" aria-selected="false"><span>语音与音色</span><small>合成服务、试听与 QQ 语音</small></button>
 <button data-tab="runtime" aria-selected="false"><span>运行设置</span><small>队列、超时与本机数据</small></button>
 </nav></div>
-<div id="collectionSummary" class="collection-summary">QQ Bot</div>
+<div id="collectionSummary" class="collection-summary" aria-live="polite"></div>
+<button id="manageBot" class="bot-account" title="连接与绑定">
+  <span class="bot-symbol"><span id="botGroupStatus" aria-hidden="true"></span></span>
+  <span id="connectionStatus" class="connection-status">正在连接</span>
+</button>
 </aside>
 <main class="detail-pane">
-<section id="emptyDetail" class="empty-detail"><p id="emptyDetailText">选择一项会话以查看</p></section>
+<div class="page-notices"><p id="error" role="alert"></p><p id="feedback" role="status"></p></div>
+<section id="emptyDetail" class="empty-detail">
+  <div id="emptySymbol"></div><h2 id="emptyDetailText">正在读取会话…</h2>
+  <p id="emptyHint"></p><button id="emptyAction" hidden></button>
+</section>
 <div id="detailContent" class="detail-content" hidden>
-<div class="detail-topline"><button id="backToList" class="back-button">‹ 返回列表</button><span id="connectionStatus" class="connection-status">读取状态</span><div id="sessionTopbar" class="session-topbar" hidden></div><div class="row connection-actions"><button id="start">启动</button><button id="stop">停止</button></div></div>
-<p id="error" role="alert"></p><p id="feedback" role="status"></p>
-<section class="tab" id="tab-connection" hidden><h2>连接 QQ 与 Codex</h2><p>绑定机器人，选择本机工作目录，然后从 QQ 发起任务。</p><div class="section"><div class="connection-grid"><div><h3>QQ Bot</h3><p id="bindingStatus">读取绑定状态</p><div class="row"><button class="primary" id="bind">手机 QQ 扫码</button><button id="cancelBind">取消扫码</button><button class="danger" id="unbind">解绑</button></div><p><a id="qrLink" target="_blank" rel="noreferrer"></a></p><p id="qrStatus" class="notice" role="status" hidden></p><details><summary>使用 AppID / AppSecret 手动绑定</summary><form id="credentials"><label class="field"><span>AppID</span><input name="appId" required autocomplete="off"></label><label class="field"><span>AppSecret</span><input name="appSecret" required type="password" autocomplete="new-password"></label><button type="submit">保存凭据并连接</button></form></details></div><img id="qr" alt="使用手机 QQ 扫码绑定 QQ Bot"></div><div class="notice">凭据保存在本机，页面不会回显 AppSecret。首次连接后，消息来源会显示在「访问范围」中。</div></div><div class="section"><h3>本机 Codex</h3><p id="accountStatus">正在读取登录状态</p><div class="row"><button id="login">登录 Codex</button><button id="refreshAccount">刷新状态</button><a id="loginLink" target="_blank" rel="noreferrer">继续 Codex 登录</a></div></div><div class="section"><h3>工作位置</h3><div id="connectionFields" class="fields"></div></div></section>
+<div class="detail-topline">
+<button id="backToList" class="tool-button" aria-label="返回列表" title="返回列表"></button>
+<button id="toggleSidebar" class="tool-button" aria-label="收起侧栏" title="收起侧栏" aria-expanded="true"></button>
+<span id="panelName">设置</span><div id="sessionTopbar" class="session-topbar" hidden></div><div class="row connection-actions"><button id="start">启动</button><button id="stop">停止</button></div></div>
+
+<section class="tab" id="tab-connection" hidden><h2>连接 QQ 与 Codex</h2><p>绑定机器人，选择本机工作目录，然后从 QQ 发起任务。</p><div class="section"><div class="connection-grid"><div><h3>QQ Bot</h3><p id="bindingStatus">读取绑定状态</p><div class="row"><button class="primary" id="bind">手机 QQ 扫码</button><button id="cancelBind">取消扫码</button><button class="danger" id="unbind">解绑</button></div><p><a id="qrLink" target="_blank" rel="noreferrer"></a></p><p id="qrStatus" class="notice" role="status" hidden></p><details><summary>使用 AppID / AppSecret 手动绑定</summary><form id="credentials"><label class="field"><span>AppID</span><input name="appId" required autocomplete="off"></label><label class="field"><span>AppSecret</span><input name="appSecret" required type="password" autocomplete="new-password"></label><button type="submit">保存凭据并连接</button></form></details></div><img id="qr" alt="使用手机 QQ 扫码绑定 QQ Bot"></div><div class="notice">凭据保存在本机，页面不会回显 AppSecret。首次连接后，消息来源会显示在「访问范围」中。</div></div><div class="section" id="networkDiagnostics" hidden><h3>网络诊断</h3><div id="networkDetails"></div></div><div class="section"><h3>本机 Codex</h3><p id="accountStatus">正在读取登录状态</p><div class="row"><button id="login">登录 Codex</button><button id="refreshAccount">刷新状态</button><a id="loginLink" target="_blank" rel="noreferrer">继续 Codex 登录</a></div></div><div class="section"><h3>工作位置</h3><div id="connectionFields" class="fields"></div></div></section>
 <section class="tab" id="tab-access" hidden>
   <h2>访问范围</h2><p>允许哪些用户和群使用本机 Codex。</p>
   <div id="accessFields" class="fields"></div>
@@ -180,7 +190,7 @@
 <footer id="detailFooter" class="detail-footer" hidden><span id="saveStatus" role="status">设置保存在本机</span><div class="row"><button id="reload">重新读取</button><button id="save" class="primary" disabled>保存设置</button></div></footer>
 </main>
 </div></div>
-<dialog id="sessionSettingsDialog" aria-labelledby="sessionSettingsTitle"><header class="dialog-header"><div><h2 id="sessionSettingsTitle">会话设置</h2><p id="sessionSettingsPeer"></p></div><button id="closeSessionSettings" class="icon-button" aria-label="关闭会话设置">×</button></header><div class="dialog-body"><section class="session-settings-summary" aria-label="当前会话详细信息"><h3>当前会话</h3><p id="chatState"></p><p id="contextUsageDetails"></p><p id="chatPermissions"></p><p id="chatStorage" class="mono"></p></section><div id="sessionSettingsBody"></div></div></dialog>
+<dialog id="sessionSettingsDialog" aria-labelledby="sessionSettingsTitle"><header class="dialog-header"><div><h2 id="sessionSettingsTitle">会话设置</h2><p id="sessionSettingsPeer"></p></div><button id="closeSessionSettings" class="icon-button" aria-label="关闭会话设置">×</button></header><div class="dialog-body"><details class="session-settings-summary"><summary><span>当前会话</span><span id="chatState"></span></summary><p id="contextUsageDetails"></p><p id="chatImageMode"></p><p id="chatDeliveryNote"></p><p id="chatPermissions"></p><p id="chatStorage" class="mono"></p></details><div id="sessionSettingsBody"></div></div></dialog>
 <dialog id="renameSessionDialog" aria-labelledby="renameSessionTitle" class="rename-dialog"><header class="dialog-header"><div><h2 id="renameSessionTitle">重命名会话</h2><p id="renameSessionPeer"></p></div><button id="closeRenameSession" class="icon-button" aria-label="关闭重命名">×</button></header><form id="renameSessionForm" class="dialog-body"><label class="field"><span>会话名称</span><input id="sessionNameInput" maxlength="80" autocomplete="off" placeholder="输入会话名称"></label><p class="notice">留空使用默认名称。</p><p id="renameSessionError" role="alert"></p><div class="row rename-actions"><button id="cancelRenameSession" type="button">取消</button><button id="saveSessionName" class="primary" type="submit">保存名称</button></div></form></dialog>
 <dialog id="directMessageDialog" aria-labelledby="directMessageTitle" class="compose-dialog">
   <header class="dialog-header"><div><h2 id="directMessageTitle">通过机器人发送</h2><p>直接以 QQ Bot 身份发送文字、图片或文件，不调用 AI。</p></div><button id="closeDirectMessage" class="icon-button" aria-label="关闭直接发送">×</button></header>
@@ -206,5 +216,59 @@
     <div class="dialog-actions"><span class="notice">Ctrl+Enter 发送</span><div class="row"><button id="cancelDirectMessage" type="button">取消</button><button id="sendDirectMessage" class="primary" type="submit">发送到 QQ</button></div></div>
   </form>
 </dialog>
-<dialog id="desktopSessionsDialog" aria-labelledby="desktopSessionsTitle" class="desktop-dialog"><header class="dialog-header"><div><h2 id="desktopSessionsTitle">Codex 项目会话</h2><p id="desktopSource"></p></div><button id="closeDesktopSessions" class="icon-button" aria-label="关闭项目会话">×</button></header><div class="dialog-body desktop-body"><p class="notice">在原会话中继续工作，保留其模型、权限和上下文。目标忙碌时等待空闲；任务执行所需的确认在 Codex 中处理。</p><p id="desktopError" role="alert"></p><div class="desktop-layout"><aside class="desktop-picker"><input id="desktopSearch" type="search" aria-label="搜索项目或会话" placeholder="搜索项目或会话"><select id="desktopProject" aria-label="筛选项目"><option value="">全部项目</option></select><select id="desktopThreadList" size="9" aria-label="Codex 会话"></select><div class="row"><button id="desktopReload" type="button">刷新会话</button><button id="desktopMore" type="button" hidden>加载更多</button></div><small id="desktopListStatus"></small></aside><section class="desktop-detail"><h3 id="desktopTargetTitle">选择一项会话</h3><p id="desktopTargetInfo" class="notice"></p><a id="desktopOpenTarget" hidden>在 Codex 中打开</a><div id="desktopHistory" class="desktop-history" aria-label="桌面会话最近消息"></div><form id="desktopTaskForm"><label class="field"><span>下达任务</span><textarea id="desktopPrompt" rows="4" maxlength="32000" placeholder="希望选中会话完成的任务"></textarea></label><label class="desktop-notify"><input id="desktopNotify" type="checkbox" checked>完成后将文字结果回传到当前 QQ 会话</label><div class="dialog-actions"><span id="desktopDispatchStatus" class="notice" role="status"></span><button id="desktopDispatch" class="primary" type="submit" disabled>派发任务</button></div></form></section></div><section class="section"><div class="card-head"><h3>当前 QQ 会话的派发任务</h3><button id="desktopRefreshJobs" type="button">刷新进度</button></div><div id="desktopJobs" aria-live="polite"></div></section></div></dialog>
+<dialog id="desktopSessionsDialog" aria-labelledby="desktopSessionsTitle" class="desktop-dialog">
+  <header class="dialog-header">
+    <div><h2 id="desktopSessionsTitle">Codex 项目会话</h2><p id="desktopSource"></p></div>
+    <button id="closeDesktopSessions" class="icon-button" aria-label="关闭项目会话">×</button>
+  </header>
+  <div class="dialog-body desktop-body">
+    <div class="desktop-modes" role="group" aria-label="任务目标">
+      <button type="button" id="desktopExistingMode" aria-pressed="true">已有会话</button>
+      <button type="button" id="desktopNewMode" aria-pressed="false">新建本机会话</button>
+    </div>
+    <p id="desktopHint" class="notice"></p>
+    <p id="desktopError" role="alert"></p>
+    <div class="desktop-layout">
+      <aside id="desktopExistingPicker" class="desktop-picker">
+        <input id="desktopSearch" type="search" aria-label="搜索项目或会话" placeholder="搜索项目或会话">
+        <select id="desktopProject" aria-label="筛选项目"><option value="">全部项目</option></select>
+        <select id="desktopThreadList" size="9" aria-label="Codex 会话"></select>
+        <div class="row">
+          <button id="desktopReload" type="button">刷新会话</button>
+          <button id="desktopMore" type="button" hidden>加载更多</button>
+        </div>
+        <small id="desktopListStatus"></small>
+      </aside>
+      <aside id="desktopNewPicker" class="desktop-picker" hidden>
+        <label class="field"><span>本机项目</span><select id="desktopNewProject" aria-describedby="desktopNewPath"></select></label>
+        <small id="desktopNewPath" class="notice" role="status"></small>
+        <button id="desktopReloadProjects" type="button">刷新项目</button>
+      </aside>
+      <section class="desktop-detail">
+        <div id="desktopExistingDetail">
+          <h3 id="desktopTargetTitle">选择一项会话</h3><p id="desktopTargetInfo" class="notice"></p>
+          <a id="desktopOpenTarget" hidden>在 Codex 中打开</a>
+          <div id="desktopHistory" class="desktop-history" aria-label="桌面会话最近消息"></div>
+        </div>
+        <form id="desktopTaskForm">
+          <label class="field" id="desktopNewDetail" hidden><span>会话标题（可选）</span>
+            <input id="desktopNewTitle" maxlength="120" placeholder="留空由 Codex 命名">
+          </label>
+          <label class="field"><span id="desktopPromptLabel">下达任务</span>
+            <textarea id="desktopPrompt" rows="4" maxlength="32000" placeholder="希望选中会话完成的任务"></textarea>
+          </label>
+          <label class="desktop-notify"><input id="desktopNotify" type="checkbox" checked>完成后将文字结果回传到当前 QQ 会话</label>
+          <div class="dialog-actions">
+            <span id="desktopDispatchStatus" class="notice" role="status"></span>
+            <button id="desktopDispatch" class="primary" type="submit" disabled>派发任务</button>
+          </div>
+        </form>
+      </section>
+    </div>
+    <section class="section">
+      <div class="card-head"><h3>当前 QQ 会话的派发任务</h3><button id="desktopRefreshJobs" type="button">刷新进度</button></div>
+      <div id="desktopJobs" aria-live="polite"></div>
+    </section>
+  </div>
+</dialog>
 <script>window.__QQBOT_MODE__="__MODE__";</script><script>__APP_SCRIPT__</script></body></html>

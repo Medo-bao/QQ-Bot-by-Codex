@@ -38,7 +38,7 @@ export function callService(method: string, params: Record<string, unknown> = {}
 }
 
 export async function ensureService(directory = dataDirectory()): Promise<void> {
-  try { await callService('status', {}, directory); return; }
+  try { await callService('status', { probe: true }, directory); return; }
   catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code || '')) throw error; }
   new ConfigStore(directory);
   const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
@@ -69,7 +69,7 @@ export async function ensureService(directory = dataDirectory()): Promise<void> 
   child.unref();
   for (let i = 0; i < 80; i++) {
     if (spawnError) throw spawnError;
-    try { await callService('status', {}, directory); return; }
+    try { await callService('status', { probe: true }, directory); return; }
     catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code || '')) throw error; }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }

@@ -128,17 +128,27 @@ authentication. Do not probe debug ports, read passwords or copy cookies.
 This read-only tool needs full access and an attached desktop chat using the
 same ChatGPT account. Native browser and website permission checks remain in force.
 
-## Dispatch to existing desktop conversations
+## Work with local Codex desktop conversations
 
-Use `qqbot_desktop` when the user explicitly asks another existing Codex
-conversation to work. Select the exact project and conversation using `list`
-and `read`, then `dispatch` the requested task once. `jobs` reports progress.
-The selected QQ conversation needs full access and `desktopControl` enabled.
-The desktop app must be running; the original desktop conversation keeps its
-model, permissions and context. A busy target waits until idle rather than
-being interrupted. The task's final text returns to its source QQ conversation
-by default, so do not send the same result again. Pending queued tasks can be
-cancelled; already dispatched work is stopped in its original Codex conversation.
+Use `qqbot_desktop` with the source QQ conversation. Desktop control requires
+a running Codex desktop app, `desktopControl` enabled and full access for that
+QQ conversation.
+
+- When the human explicitly requests a new local Codex conversation, use
+  `projects` and match the project by label and path. Clarify ambiguous matches
+  or a missing first task. Call `create` once with the exact returned `projectId`
+  as `project_id`, the first task as `prompt` and an optional `title`.
+  Creation starts the task immediately. Never dispatch the same prompt again.
+  If creation is unconfirmed, check `jobs` and Codex before any manual retry.
+  `/new` only resets the QQ chat context.
+- For a request to work in an existing conversation, select the exact conversation
+  using `list` and `read`, then `dispatch` once with its `thread_id`. A busy
+  conversation waits until idle and keeps its model, permissions and context.
+
+Use `jobs` to check progress. The final text goes to the source QQ conversation
+by default. Avoid sending it twice. Set `notify_qq` to false when the human asks
+to skip delivery. Cancel pending tasks in the queue and handle work already
+underway in its Codex conversation.
 Never launch a second Codex process against the same desktop thread.
 
 QQ conversation threads automatically receive scoped file, question, image,

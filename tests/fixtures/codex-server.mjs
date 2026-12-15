@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { dynamicTools as fixtureTools } from '../../dist/index.js';
 
-const directory = process.argv[3];
+const directory = process.argv[3] === '-c' ? process.cwd() : process.argv[3];
 const turns = new Map();
 const loaded = new Map();
 const compactTimers = new Map();
@@ -94,6 +94,11 @@ async function execute(threadId, turnId, input) {
   }
   let generatedFile;
   if (text.startsWith('openai-image-probe')) {
+    if (text.includes('with-progress')) {
+      const item = { id: 'openai-image-progress-' + turnId, type: 'agentMessage', phase: 'commentary', text: '准备调用图片接口。' };
+      histories[threadId].find(turn => turn.id === turnId).items.push(item);
+      notify('item/completed', { ...common, item });
+    }
     const reference = text.split('\n')[1];
     const image = await ask('item/tool/call', { ...common, callId: 'openai-image', tool: 'qqbot_generate_image', arguments: {
       prompt: 'A small blue square', size: '1024x1024', ...(reference ? { reference_image_path: reference } : {}),
@@ -149,6 +154,21 @@ async function execute(threadId, turnId, input) {
     notify('item/completed', { ...common, item });
     trace({ externalFile: { file, delivery, repeated } });
     if (delivery.success) generatedFile = file;
+  }
+  if (text.includes('mixed-preview')) {
+    const folder = join(process.env.CODEX_HOME, 'generated_images', threadId);
+    mkdirSync(folder, { recursive: true });
+    for (const name of ['export.zip', 'preview.jpg']) {
+      const file = join(folder, name);
+      writeFileSync(file, 'fixture');
+      await ask('item/tool/call', { ...common, callId: 'deliver-' + name, tool: 'qqbot_send_file', arguments: { file_path: file } });
+    }
+  }
+  if (text.includes('link-only-image')) {
+    const folder = join(process.env.CODEX_HOME, 'generated_images', threadId);
+    mkdirSync(folder, { recursive: true });
+    generatedFile = join(folder, 'linked-image.png');
+    writeFileSync(generatedFile, 'image output fixture');
   }
   if (text.includes('send-generated-image')) {
     const folder = join(process.env.CODEX_HOME, 'generated_images', threadId); mkdirSync(folder, { recursive: true });
@@ -294,6 +314,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'skills/list': result(message.id, { data: [{ cwd: directory, skills: [{ name: 'fixture-skill', description: 'Fixture skill', path: join(directory, 'SKILL.md'), enabled: true }] }] }); break;
     case 'thread/start': {
       const id = 'thread_' + randomUUID(); histories[id] = []; loaded.set(id, { subscribed: true, settings: params }); saveHistory(); result(message.id, { thread: { id } }); break;
+    }
+    case 'thread/shellCommand': {
+      if (params.command !== 'echo QQ Bot') throw new Error('Unexpected origin command');
+      histories[params.threadId].push({ id: 'origin-turn', status: 'completed', items: [] });
+      saveHistory(); result(message.id, {}); break;
+    }
+    case 'thread/name/set': {
+      writeFileSync(join(directory, 'thread-name.json'), JSON.stringify(params)); result(message.id, {}); break;
     }
     case 'thread/resume': {
       // Native Codex retains unsubscribed idle threads during a grace period.

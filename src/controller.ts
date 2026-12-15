@@ -10,6 +10,7 @@ import { readConversation } from './conversation.ts';
 import { ConversationStorage } from './storage.ts';
 import { MediaStore, fileSendModeSchema } from './media.ts';
 import { readFile, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { DesktopTasks } from './desktop-tasks.ts';
@@ -34,9 +35,10 @@ export class BotController {
   private readonly liveAudio: GptLive;
   private readonly desktopAttachment: DesktopAttachmentStore;
   private readonly pairing = new PairingCodes();
+  private uiSnapshot?: { revision: string; serialized: string };
   constructor(readonly store: ConfigStore, private readonly logger: Logger) {
     this.desktopTasks = new DesktopTasks(store.directory, logger, (target, text) => this.send(target, text),
-      () => this.store.read().desktopControl, () => this.connected);
+      () => this.store.read().desktopControl, () => this.connected, () => this.store.read().codexCommand);
     this.browserAccess = new BrowserAccess(store.directory, () => this.desktopTasks.browserContext());
     this.liveAudio = new GptLive(() => this.store.read().live);
     this.desktopAttachment = new DesktopAttachmentStore(store.directory, logger);
@@ -55,8 +57,8 @@ export class BotController {
     const config = this.store.read();
     const storage = new ConversationStorage(this.store.directory, config);
     return { running: Boolean(this.bridge), connected: this.connected, reconnecting: this.reconnecting, error: this.lastError,
-      binding: this.binding, config: this.store.publicConfig(), dataDirectory: this.store.directory, storageDirectory: storage.root,
-      ...(this.bridge?.status() || { sessions: new SessionStore(this.store.directory).list(config.appId).map((session) => ({ ...session,
+      binding: this.binding, config: this.store.publicConfig(config), dataDirectory: this.store.directory, storageDirectory: storage.root,
+      ...(this.bridge?.status() || { connection: undefined, sessions: new SessionStore(this.store.directory).list(config.appId).map((session) => ({ ...session,
         imageSettings: { mode: session.imageMode || config.imageGeneration.mode }, permissions: sessionPermissions(config, session),
         storage: storage.paths({ scope: session.scope as 'c2c' | 'group', targetId: session.peerId }) })), observedPeers: {}, pending: [] }) };
   }
@@ -275,31 +277,38 @@ export class BotController {
     return this.status();
   }
 
-  async conversation(scope: 'c2c' | 'group', peerId: string, cursor?: string) {
-    const saved = new SessionStore(this.store.directory).get(`${this.store.read().appId}:${scope}:${peerId}`);
-    const live = this.bridge?.liveConversation(scope, peerId);
-    const threadId = live?.threadId || saved.threadId;
+  async conversation(scope: 'c2c' | 'group', peerId: string, cursor?: string, knownActiveTurnId?: string) {
+    const bridge = this.bridge;
+    const live = bridge?.liveConversation(scope, peerId);
+    const threadId = live?.threadId || new SessionStore(this.store.directory).get(`${this.store.read().appId}:${scope}:${peerId}`).threadId;
     if (!threadId) return { threadId: null, messages: [], activities: [], turnIds: [], nextCursor: null, pending: live?.pending || [] };
-    const page = await readConversation(this.bridge?.client || await this.controls(), threadId, cursor);
-    if (!cursor && live) {
-      const current = this.bridge!.liveConversation(scope, peerId);
-      if (current.threadId === threadId) {
-        if (current.input && current.turnId && !page.turnIds.includes(current.turnId)) {
-          page.messages.push({ ...current.input, turnId: current.turnId }); page.turnIds.push(current.turnId);
-        }
-        for (const message of current.messages) {
-          const index = page.messages.findIndex((item) => item.id === message.id);
-          const visible = { ...message, turnId: current.turnId };
-          if (index >= 0) page.messages[index] = { ...page.messages[index]!, ...visible }; else page.messages.push(visible);
-        }
-        for (const activity of current.activities) {
-          const index = page.activities.findIndex((item) => item.id === activity.id);
-          if (index >= 0) page.activities[index] = activity; else page.activities.push(activity);
-        }
+    const client = bridge?.client || await this.controls();
+    let partial = !cursor && !!knownActiveTurnId && knownActiveTurnId === live?.turnId;
+    let page = await readConversation(client, threadId, cursor, partial ? 1 : undefined);
+    let current = this.bridge?.liveConversation(scope, peerId);
+    // The native list can lag a new turn, or advance while we await it.
+    if (partial && (page.turnIds[0] !== knownActiveTurnId || current?.turnId !== knownActiveTurnId)) {
+      partial = false;
+      page = await readConversation(client, threadId);
+      current = this.bridge?.liveConversation(scope, peerId);
+    }
+    if (bridge !== this.bridge || live?.threadId !== current?.threadId) throw new Error('会话已切换，请刷新消息。');
+    if (!cursor && current?.threadId === threadId) {
+      if (current.input && current.turnId && !page.turnIds.includes(current.turnId)) {
+        page.messages.push({ ...current.input, turnId: current.turnId }); page.turnIds.unshift(current.turnId);
+      }
+      for (const message of current.messages) {
+        const index = page.messages.findIndex((item) => item.id === message.id);
+        const visible = { ...message, turnId: current.turnId };
+        if (index >= 0) page.messages[index] = { ...page.messages[index]!, ...visible }; else page.messages.push(visible);
+      }
+      for (const activity of current.activities) {
+        const index = page.activities.findIndex((item) => item.id === activity.id);
+        if (index >= 0) page.activities[index] = activity; else page.activities.push(activity);
       }
     }
-    return { threadId, messages: page.messages, activities: page.activities, activeTurnId: this.bridge?.liveConversation(scope, peerId).turnId,
-      turnIds: page.turnIds, nextCursor: page.nextCursor, pending: this.bridge?.liveConversation(scope, peerId).pending || [] };
+    return { threadId, messages: page.messages, activities: page.activities, activeTurnId: current?.turnId,
+      turnIds: page.turnIds, nextCursor: page.nextCursor, pending: current?.pending || [], ...(partial ? { partial: true } : {}) };
   }
 
   private async previewImage(scope: 'c2c' | 'group', peerId: string, path: string) {
@@ -388,7 +397,17 @@ export class BotController {
 
   async invoke(action: string, params: Record<string, any> = {}): Promise<unknown> {
     switch (action) {
-      case 'status': return this.status();
+      case 'status': {
+        if (params.probe === true) return { ready: true };
+        const status = this.status();
+        if (typeof params.knownRevision !== 'string') return status;
+        // Heartbeat changes should not invalidate the settings and conversation list.
+        const { connection, ...snapshot } = status;
+        const serialized = JSON.stringify(snapshot);
+        if (this.uiSnapshot?.serialized !== serialized) this.uiSnapshot = { serialized, revision: randomUUID() };
+        const { revision } = this.uiSnapshot;
+        return params.knownRevision === revision ? { unchanged: true, revision, connection } : { ...status, revision };
+      }
       case 'pairing': {
         if (params.scope !== 'c2c' && params.scope !== 'group' && params.scope !== 'command') throw new Error('请选择配对用途。');
         const { appId, appSecret } = this.store.read();
@@ -446,7 +465,7 @@ export class BotController {
           if (typeof params.file_path !== 'string') throw new Error('需要有效的图片路径。');
           return this.previewImage(params.scope, params.target_id, params.file_path);
         }
-        if (params.action === 'history') return this.conversation(params.scope, params.target_id, params.cursor);
+        if (params.action === 'history') return this.conversation(params.scope, params.target_id, params.cursor, params.knownActiveTurnId);
         if (params.action === 'rename') return this.session(params.scope, params.target_id, 'rename', { name: params.name });
         if (params.action === 'upload') {
           if (!this.bridge || !this.connected) throw new Error('QQ 连接尚未启动。');

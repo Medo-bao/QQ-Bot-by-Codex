@@ -1,7 +1,7 @@
 import { createConnection, type Socket } from 'node:net';
 import { randomUUID } from 'node:crypto';
 
-export type DesktopTool = 'list_threads' | 'list_projects' | 'read_thread' | 'send_message_to_thread' | 'wait_threads';
+export type DesktopTool = 'list_threads' | 'list_projects' | 'create_thread' | 'read_thread' | 'send_message_to_thread' | 'wait_threads';
 export interface DesktopCaller { threadId?: string; turnId?: string; }
 
 /** Uses the same local tool transport as the bundled Codex desktop plugin. */
@@ -80,11 +80,13 @@ export class DesktopAppClient {
       new Map<string, string>((result.tools || []).map((item: any) => [item.name, item.namespace]))).catch(error => { this.catalog = undefined; throw error; });
     const namespace = (await this.catalog).get(tool);
     if (!namespace) throw new Error(`当前 Codex 桌面未提供 ${tool}，请更新 Codex 后重试。`);
+    if ((tool === 'create_thread' || tool === 'send_message_to_thread') && (!caller.threadId || !caller.turnId))
+      throw new Error('派发任务需要已核实的 QQ Bot 来源会话。');
     const threadId = caller.threadId || this.ownerThreadId;
     if (!threadId) throw new Error('缺少发起会话信息，请从 Codex 重新打开 QQ Bot。');
     let turnId = caller.turnId || 'mcp-turn-context';
     // Desktop history projections can lag; obtain the live caller turn from the app.
-    if (!caller.turnId && ['wait_threads', 'send_message_to_thread'].includes(tool)) {
+    if (!caller.turnId && tool === 'wait_threads') {
       const readNamespace = (await this.catalog).get('read_thread');
       if (!readNamespace) throw new Error('Codex 桌面未提供会话读取接口。');
       const context = await this.invoke('read_thread', readNamespace, { threadId, hostId: 'local', turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 1 }, threadId, turnId);
