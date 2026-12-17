@@ -10,6 +10,9 @@ for (const path of ['plugin.json', 'mcp.json']) await rm(resolve(output, path), 
 const files = [
   '.codex-plugin/plugin.json', 'skills/qqbot/SKILL.md', 'skills/qqbot/agents/openai.yaml',
   'assets/icons/qq_logo.svg', 'assets/icons/qqbot_logo.svg', 'LICENSE', 'README.md', 'README_EN.md',
+  // Documentation uses these four public demo captures only.
+  'assets/readme/conversation.png', 'assets/readme/connect.png',
+  'assets/readme/owner.png', 'assets/readme/dispatch.png',
   'CHANGELOG.md', 'CHANGELOG_EN.md', 'dist/cli.js', 'dist/package.json', 'dist/settings.html',
 ];
 for (const path of files) {

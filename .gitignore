@@ -23,6 +23,12 @@
 !/assets/
 /assets/*
 !/assets/icons/
+!/assets/readme/
+/assets/readme/*
+!/assets/readme/conversation.png
+!/assets/readme/connect.png
+!/assets/readme/owner.png
+!/assets/readme/dispatch.png
 !/.agents/
 /.agents/*
 !/.agents/plugins/
