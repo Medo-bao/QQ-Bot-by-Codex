@@ -185,7 +185,7 @@ Use `action="status"` only for login questions. It distinguishes signed in, sign
 | `/bot-ping`, `/bot-version`, `/bot-help` | Connectivity, version and help |
 | `/answer <request-id> <answer>` | Respond to a pending question or approval |
 
-These commands work in permitted private and group chats and retain the configured access rules and request-owner checks. Downloaded image suffixes follow the actual file header without re-encoding. See the [upstream adaptation record](docs/UPSTREAM_PORTS.md) for the migration scope.
+These commands work in permitted private and group chats and retain the configured access rules and request-owner checks. Downloaded image suffixes follow the actual file header without re-encoding.
 
 ## Local data
 
@@ -213,7 +213,7 @@ storage/bot-<AppID>/<private|group>/peer-<OpenID>/
 
 Renaming a chat retains its stable directory. Task workspaces and archives are separate, and resets retain old archives. The settings page listens on loopback only, and status tools do not return AppSecret.
 
-**The repository and source releases contain only software source, tests, documentation and plugin icons. They exclude local credentials, configuration, conversations, logs, databases, attachments and generated files.**
+**The repository provides the source code, scripts, icons and documentation needed to build, install and run the plugin. It excludes local credentials, settings, conversations, logs, databases, attachments and generated files.**
 
 ## Local maintenance
 

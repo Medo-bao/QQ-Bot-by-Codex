@@ -1,7 +1,6 @@
 # Publish source files only. Local data and generated assets stay outside Git.
 /*
 !/.gitignore
-!/.npmignore
 !/.env.example
 !/LICENSE
 !/README.md
@@ -16,12 +15,12 @@
 !/tsconfig.json
 !/src/
 !/scripts/
-!/tests/
+/scripts/*
+!/scripts/build.mjs
+!/scripts/install.ps1
+!/scripts/package-plugin.mjs
 !/skills/
 !/assets/
-!/docs/
-/docs/*
-!/docs/UPSTREAM_PORTS.md
 /assets/*
 !/assets/icons/
 !/.agents/
@@ -29,6 +28,13 @@
 !/.agents/plugins/
 /.agents/plugins/*
 !/.agents/plugins/marketplace.json
+
+# Keep development fixtures and tests out of the installation source.
+tests/
+__tests__/
+fixtures/
+*.test.*
+*.spec.*
 
 # Never include dependencies, build products or local runtime files.
 node_modules/

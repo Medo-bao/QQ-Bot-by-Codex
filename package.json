@@ -11,9 +11,6 @@
   "scripts": {
     "build": "tsc --noEmit && node scripts/build.mjs",
     "start": "node dist/cli.js",
-    "test": "node --test tests/integration.test.mjs",
-    "check:codex": "node scripts/check-codex.mjs",
-    "check:native": "node scripts/check-native.mjs",
     "package:plugin": "node scripts/package-plugin.mjs",
     "package:portable": "npm run build && node scripts/package-plugin.mjs --zip"
   },
