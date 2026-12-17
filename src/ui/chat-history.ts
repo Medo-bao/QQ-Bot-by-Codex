@@ -1,3 +1,4 @@
+import { formatTurnDuration } from '../turn-timing.ts';
 import { icon } from './icons.ts';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import { assistantText } from '../message-format.ts';
@@ -18,7 +19,7 @@ type ChatRecord = {
   threadId?: string | null; turnIds: string[]; messages: any[]; activities: any[]; activityOpen: Map<string, boolean>;
   previews: Map<string, string>; activeTurnId?: string; pending: any[]; optimistic: any[]; draft: string; draftRevision: number;
   scrollTop: number; followLatest: boolean; loaded: boolean; loading: boolean; olderLoaded: boolean; nextCursor?: string | null;
-  lastActive?: number; error?: string; historyError?: string; taskError?: string; sending?: boolean; wasBusy?: boolean; lastPartial?: string;
+  lastActive?: number; desktopUpdated?: number; error?: string; historyError?: string; taskError?: string; sending?: boolean; wasBusy?: boolean; lastPartial?: string;
   loadOlder?: boolean; reload?: boolean;
 };
 
@@ -42,8 +43,9 @@ export function bindChatHistory({ api, getApp, sessionFor, isSelected, submitCha
       else if (force) record.reload = true;
       return;
     }
-    const busy = Boolean(session.busy || session.queued);
-    if (!force && !cursor && record.loaded && !busy && !record.wasBusy && record.lastActive === session.lastActive && record.threadId === (session.threadId || null)) return;
+    const busy = Boolean(session.busy || session.queued || session.desktopState?.phase === 'running' || session.desktopState?.phase === 'waiting');
+    if (!force && !cursor && record.loaded && !busy && !record.wasBusy && record.lastActive === session.lastActive &&
+        record.desktopUpdated === session.desktopState?.updated && record.threadId === (session.threadId || null)) return;
     const knownActiveTurnId = !cursor && !force && session.busy && record.threadId === session.threadId &&
       record.activeTurnId === record.turnIds.at(-1) ? record.activeTurnId : undefined;
     let redraw = true;
@@ -71,6 +73,7 @@ export function bindChatHistory({ api, getApp, sessionFor, isSelected, submitCha
       else {
         record.activeTurnId = data.activeTurnId;
         record.lastActive = session.lastActive;
+        record.desktopUpdated = session.desktopState?.updated;
         record.wasBusy = busy;
       }
       record.pending = data.pending || [];
@@ -185,6 +188,21 @@ export function bindChatHistory({ api, getApp, sessionFor, isSelected, submitCha
       const activities = activitiesByTurn.get(turnId) || [];
       const terminal = activities.find(item => item.kind === 'turnStatus');
       const tools = activities.filter(item => item !== terminal);
+      const timed = terminal?.durationMs != null;
+      const appendTiming = (node: HTMLElement) => {
+        node.classList.add('turn-timed');
+        if (terminal.status !== 'completed') {
+          const result = document.createElement('span');
+          result.className = 'turn-result';
+          result.textContent = terminal.label;
+          node.append(result);
+        }
+        const time = document.createElement('time');
+        time.dateTime = 'PT' + terminal.durationMs / 1000 + 'S';
+        time.textContent = formatTurnDuration(terminal.durationMs);
+        time.title = 'Codex 本轮执行 ' + terminal.durationMs.toLocaleString('zh-CN') + ' 毫秒，不含排队及结束后的 QQ 投递时间';
+        node.append(time);
+      };
       const appendGroup = (node: HTMLElement) => {
         if (terminal?.status !== 'interrupted' || turnId !== record.turnIds.at(-1) || record.activeTurnId || record.optimistic.length) {
           messages.append(node); return;
@@ -205,7 +223,12 @@ export function bindChatHistory({ api, getApp, sessionFor, isSelected, submitCha
       };
       if (!comments.length && !tools.length && (terminal || turnId !== record.activeTurnId)) {
         if (terminal) {
-          const notice = document.createElement('p'); notice.className = 'turn-status'; notice.innerHTML = icon('stop'); notice.append(terminal.label);
+          const notice = document.createElement('p'); notice.className = 'turn-status';
+          if (timed) appendTiming(notice);
+          else {
+            if (terminal.status === 'interrupted') notice.innerHTML = icon('stop');
+            notice.append(terminal.label);
+          }
           appendGroup(notice);
         }
         return;
@@ -217,12 +240,19 @@ export function bindChatHistory({ api, getApp, sessionFor, isSelected, submitCha
       details.ontoggle = () => { if (details.isConnected && details.open !== renderedOpen) { record.activityOpen.set(turnId, details.open); renderedOpen = details.open; } };
       const summary = document.createElement('summary');
       const thinking = tools.some(tool => tool.kind === 'reasoning' && tool.status === 'running');
-      const label = document.createElement('span'); label.className = 'activity-label';
-      const active = turnId === record.activeTurnId;
-      label.textContent = terminal?.label ?? (active ? thinking ? '正在思考' : '正在处理'
-        : tools.length ? `查看过程 · ${tools.length} 步` : `查看进展 · ${comments.length} 条`);
-      summary.innerHTML = icon('down');
-      summary.append(label); details.append(summary);
+      if (timed) {
+        appendTiming(summary);
+        if (tools.length) summary.append('· ' + tools.length + ' 步');
+        summary.insertAdjacentHTML('beforeend', icon('down'));
+      } else {
+        const label = document.createElement('span'); label.className = 'activity-label';
+        const active = turnId === record.activeTurnId;
+        label.textContent = terminal?.label ?? (active ? thinking ? '正在思考' : '正在处理'
+          : tools.length ? `查看过程 · ${tools.length} 步` : `查看进展 · ${comments.length} 条`);
+        summary.innerHTML = icon('down');
+        summary.append(label);
+      }
+      details.append(summary);
       if (terminal) details.dataset.status = terminal.status;
       const body = document.createElement('div'); body.className = 'activity-body';
       const entries = [...comments.map((comment, index) => ({ comment, tool: null as any, order: comment.order ?? index })),
@@ -303,7 +333,13 @@ export function bindChatHistory({ api, getApp, sessionFor, isSelected, submitCha
       if (pending.multiple) { const hint = document.createElement('p'); hint.textContent = '在输入框填写多个编号，以逗号分隔。'; question.append(hint); }
       question.append(title, text, options); messages.append(question);
     }
-    if (record.historyError || record.taskError) { const error = document.createElement('p'); error.textContent = record.historyError || record.taskError || ''; error.className = 'chat-error'; error.setAttribute('role', 'alert'); messages.append(error); }
+    const latest = record.messages.at(-1);
+    const alreadyShown = latest?.phase === 'error' && latest.text === '处理失败：' + record.taskError;
+    const alert = record.historyError || (!alreadyShown && record.taskError);
+    if (alert) {
+      const error = document.createElement('p'); error.textContent = alert;
+      error.className = 'chat-error'; error.setAttribute('role', 'alert'); messages.append(error);
+    }
     followSize.disconnect();
     container.replaceChildren(messages);
     followSize.observe(container);

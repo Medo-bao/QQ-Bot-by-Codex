@@ -5,7 +5,7 @@ import { QQBridge, QQDeliveryError } from './bridge.ts';
 import { QQTransport, type IncomingMessage } from './qq-transport.ts';
 import { isGroupMemberId, maxGroupMentions, type DirectMentions, type Logger, type ReplyTarget } from './types.ts';
 import QRCode from 'qrcode';
-import { SessionStore, sessionNameSchema, sessionSettingsSchema, sessionPermissions } from './session-store.ts';
+import { SessionStore, sessionNameSchema, sessionSettingsSchema, sessionPermissions, effectivePermissions, sessionRole } from './session-store.ts';
 import { readConversation } from './conversation.ts';
 import { ConversationStorage } from './storage.ts';
 import { MediaStore, fileSendModeSchema } from './media.ts';
@@ -59,7 +59,9 @@ export class BotController {
     return { running: Boolean(this.bridge), connected: this.connected, reconnecting: this.reconnecting, error: this.lastError,
       binding: this.binding, config: this.store.publicConfig(config), dataDirectory: this.store.directory, storageDirectory: storage.root,
       ...(this.bridge?.status() || { connection: undefined, sessions: new SessionStore(this.store.directory).list(config.appId).map((session) => ({ ...session,
-        imageSettings: { mode: session.imageMode || config.imageGeneration.mode }, permissions: sessionPermissions(config, session),
+        native: Boolean(session.threadId && session.nativeThreadIds?.includes(session.threadId)),
+        imageSettings: { mode: session.imageMode || config.imageGeneration.mode }, role: sessionRole(config, session.scope, session.peerId),
+        permissions: effectivePermissions(config, session, session.scope, session.peerId),
         storage: storage.paths({ scope: session.scope as 'c2c' | 'group', targetId: session.peerId }) })), observedPeers: {}, pending: [] }) };
   }
 
@@ -74,6 +76,12 @@ export class BotController {
     if (this.bridge) await this.stop();
     const config = this.store.read();
     if (!config.appId || !config.appSecret) throw new Error('尚未绑定 QQ 机器人，请打开 qqbot_setup 返回的本地页面扫码或手动填写 AppID / AppSecret。');
+    // A 0.2 desktop thread can share an ID with an older, incomplete local
+    // history. Never silently open that stale copy or dispatch a normal chat.
+    if (new SessionStore(this.store.directory).list(config.appId).some(peer =>
+      peer.threadId && peer.nativeThreadIds?.includes(peer.threadId)))
+      throw new Error('检测到 0.2.0 原生会话，请先保存新增问答并恢复独立会话映射。');
+    config.nativeConversations = false;
     this.lastError = undefined;
     const logger: Logger = { ...this.logger,
       debug: (text) => { if (config.debug) this.logger.info(text); else this.logger.debug(text); } };
@@ -114,19 +122,32 @@ export class BotController {
 
   async configure(patch: Record<string, unknown>): Promise<unknown> {
     const bridge = this.bridge;
-    const { accessBaseline, ...changes } = patch;
+    const { accessBaseline, accessAppId, ...settings } = patch;
     const previous = this.store.read();
+    if (settings.nativeConversations === true) throw new Error('普通 QQ 聊天使用独立会话，请通过项目会话主动派发桌面任务。');
+    const changes = this.store.bindingPatch(settings, previous);
+    if (previous.nativeConversations) changes.nativeConversations = false;
+    if (changes.access && accessAppId !== undefined && accessAppId !== previous.appId)
+      throw new Error('绑定的机器人已更改，请重新读取访问范围。');
     if (changes.access && typeof changes.access === 'object' && accessBaseline && typeof accessBaseline === 'object') {
       const baseline = accessBaseline as Record<string, unknown>;
-      if (Object.keys(changes.access).some(key => !isDeepStrictEqual(baseline[key], (previous.access as Record<string, unknown>)[key]))) {
+      const fields = Object.keys(changes.access);
+      const policy = ['permissionMode', 'ownerId', 'permissionUsers', 'permissionGroups'];
+      if (fields.some(key => policy.includes(key) || key === 'isolateRoles')) fields.push(...policy);
+      if (fields.some(key => !isDeepStrictEqual(baseline[key], (previous.access as Record<string, unknown>)[key]))) {
         throw new Error('这项访问设置已更新，请重新读取设置后再保存。');
       }
     }
     const config = this.store.preview(changes);
     const contextChanged = config.contextWindow !== previous.contextWindow;
     const restart = bridge?.requiresRestart(config);
-    if (bridge && restart && bridge.status().sessions.some(session => session.busy || session.queued)) {
-      throw new Error('此设置需要重新连接 QQ，请等待当前任务与排队消息处理完成后保存，或先中止任务。');
+    if (bridge && (restart || changes.access)) {
+      for (const session of bridge.status().sessions) {
+        if (!session.busy && !session.queued && session.contextOperation?.status !== 'running') continue;
+        if (restart) throw new Error('此设置需要重新连接 QQ，请等待当前任务与排队消息处理完成后保存，或先中止任务。');
+        if (session.role !== sessionRole(config, session.scope, session.peerId))
+          throw new Error('权限变更涉及正在处理或排队的会话，请等任务结束后保存。');
+      }
     }
     this.pairing.reconcile(previous, this.store.update(changes));
     this.liveAudio.setLocalIdleMinutes(config.live.sovits.idleMinutes);
@@ -192,7 +213,7 @@ export class BotController {
   async unbind(): Promise<unknown> {
     this.cancelBinding(); await this.stop();
     if (process.env.QQBOT_APPID || process.env.QQBOT_SECRET) throw new Error('请先移除 QQBOT_APPID / QQBOT_SECRET 环境变量，再解绑。');
-    this.pairing.reconcile(this.store.read(), this.store.update({ appId: '', appSecret: '' }));
+    this.pairing.reconcile(this.store.read(), this.store.update({ appId: '', appSecret: '', access: { ownerId: '' } }));
     return this.status();
   }
 
@@ -255,7 +276,9 @@ export class BotController {
       const name = sessionNameSchema.parse(settings.name);
       const sessions = new SessionStore(this.store.directory);
       const key = `${this.store.read().appId}:${scope}:${peerId}`;
-      sessions.set(key, { ...sessions.get(key), name });
+      const saved = sessions.get(key);
+      const native = saved.threadId && saved.nativeThreadIds?.includes(saved.threadId);
+      sessions.set(key, { ...saved, name, ...(native ? { sidebarPending: true } : {}) });
     } else if (action === 'configure') {
       const patch = sessionSettingsSchema.parse(settings);
       const config = this.store.read();
@@ -280,9 +303,14 @@ export class BotController {
   async conversation(scope: 'c2c' | 'group', peerId: string, cursor?: string, knownActiveTurnId?: string) {
     const bridge = this.bridge;
     const live = bridge?.liveConversation(scope, peerId);
-    const threadId = live?.threadId || new SessionStore(this.store.directory).get(`${this.store.read().appId}:${scope}:${peerId}`).threadId;
+    const saved = !live?.threadId ? new SessionStore(this.store.directory).get(`${this.store.read().appId}:${scope}:${peerId}`) : undefined;
+    const threadId = live?.threadId || saved?.threadId;
     if (!threadId) return { threadId: null, messages: [], activities: [], turnIds: [], nextCursor: null, pending: live?.pending || [] };
-    const client = bridge?.client || await this.controls();
+    const base = bridge?.client || await this.controls();
+    if (live?.native || saved?.nativeThreadIds?.includes(threadId))
+      throw new Error('该聊天仍保存在 0.2.0 桌面端，请先恢复独立会话映射。');
+    const client = base;
+    await client.start();
     let partial = !cursor && !!knownActiveTurnId && knownActiveTurnId === live?.turnId;
     let page = await readConversation(client, threadId, cursor, partial ? 1 : undefined);
     let current = this.bridge?.liveConversation(scope, peerId);
@@ -306,6 +334,10 @@ export class BotController {
         const index = page.activities.findIndex((item) => item.id === activity.id);
         if (index >= 0) page.activities[index] = activity; else page.activities.push(activity);
       }
+    }
+    if (!partial) {
+      const storage = new ConversationStorage(this.store.directory, bridge?.config ?? this.store.read());
+      storage.includeRestored({ scope, targetId: peerId }, threadId, page);
     }
     return { threadId, messages: page.messages, activities: page.activities, activeTurnId: current?.turnId,
       turnIds: page.turnIds, nextCursor: page.nextCursor, pending: current?.pending || [], ...(partial ? { partial: true } : {}) };
@@ -331,7 +363,7 @@ export class BotController {
     const sessions = new SessionStore(this.store.directory);
     const key = `${config.appId}:${scope}:${peerId}`;
     if (!sessions.entries().some(([id]) => id === key)) throw new Error('请先选择已有的 QQ 会话。');
-    if (sessionPermissions(config, sessions.get(key)).sandbox !== 'danger-full-access') throw new Error('访问其他项目会话需要当前 QQ 会话使用完全访问权限。');
+    if (effectivePermissions(config, sessions.get(key), scope, peerId).sandbox !== 'danger-full-access') throw new Error('访问其他项目会话需要当前 QQ 会话使用完全访问权限。');
     return this.desktopTasks.action({ scope, targetId: peerId, ...(replyUserId ? { replyUserId } : {}) }, params);
   }
 
@@ -342,7 +374,7 @@ export class BotController {
     const key = `${config.appId}:${scope}:${peerId}`;
     const sessions = new SessionStore(this.store.directory);
     if (!sessions.entries().some(([id]) => id === key)) throw new Error('请先选择已有的 QQ 会话。');
-    if (sessionPermissions(config, sessions.get(key)).sandbox !== 'danger-full-access') throw new Error('读取桌面网页需要当前 QQ 会话使用完全访问权限。');
+    if (effectivePermissions(config, sessions.get(key), scope, peerId).sandbox !== 'danger-full-access') throw new Error('读取桌面网页需要当前 QQ 会话使用完全访问权限。');
     if (action === 'status') return this.browserAccess.inspect(url);
     if (action === 'read') return this.browserAccess.read(url, maxChars);
     throw new Error('网页操作须为 status 或 read。');
@@ -361,7 +393,7 @@ export class BotController {
     const needsInternet = operation === 'create_voice' || operation === 'retry_send' || operation === 'generate' && config.live.provider !== 'sovits';
     if (needsInternet) {
       const saved = target ? new SessionStore(this.store.directory).get(`${config.appId}:${target.scope}:${target.targetId}`) : undefined;
-      const permissions = sessionPermissions(config, saved || {});
+      const permissions = target ? effectivePermissions(config, saved || {}, target.scope, target.targetId) : sessionPermissions(config, {});
       if (!permissions.networkAccess && permissions.sandbox !== 'danger-full-access') throw new Error('当前会话禁止联网，无法调用语音服务；请在会话设置中调整。');
     }
     const deliver = (id: string) => {
@@ -399,6 +431,10 @@ export class BotController {
     switch (action) {
       case 'status': {
         if (params.probe === true) return { ready: true };
+        if (this.bridge) {
+          const update = this.bridge.refreshDesktop().catch(error => this.logger.warn('读取桌面会话状态失败：' + String(error)));
+          await Promise.race([update, new Promise<void>(resolve => setTimeout(resolve, 350).unref())]);
+        }
         const status = this.status();
         if (typeof params.knownRevision !== 'string') return status;
         // Heartbeat changes should not invalidate the settings and conversation list.

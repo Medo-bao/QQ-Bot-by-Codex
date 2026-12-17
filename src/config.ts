@@ -10,6 +10,9 @@ import { localSpeechStatus } from './sovits.ts';
 import { autoSendGeneratedImages, imageApiCredential, imageGenerationConfigSchema, imageGenerationModels } from './image-generation.ts';
 
 const accessMode = z.enum(['open', 'allowlist', 'disabled']);
+const permissionIds = z.array(z.string().trim().max(128).refine(id => !/\s/.test(id), '每行填写一个完整的 OpenID。'))
+  .default([]).transform(ids => [...new Set(ids.filter(Boolean))]);
+const ownerOnly = () => ({ permissionMode: 'owner' as const, isolateRoles: true, ownerId: '', permissionUsers: [], permissionGroups: [] });
 const presetSchema = z.object({
   name: z.string().default(''),
   modelProvider: z.string().default(''),
@@ -55,19 +58,29 @@ export const configSchema = z.object({
   historyLimit: z.number().int().min(0).max(100).default(10),
   contextWindow: z.number().int().min(0).default(0),
   desktopControl: z.boolean().default(true),
+  nativeConversations: z.boolean().default(false),
   groupPrompt: z.string().default(''),
   directPrompt: z.string().default(''),
   showToolResults: z.boolean().default(false),
   debug: z.boolean().default(false),
   live: liveConfigSchema.prefault({}),
   access: z.object({
+    permissionMode: z.enum(['owner', 'allowlist', 'open']).optional(),
+    permissionUsers: permissionIds,
+    permissionGroups: permissionIds,
+    isolateRoles: z.boolean().optional(),
+    ownerId: z.string().trim().max(128).refine(id => !/\s/.test(id), '请填写单个主用户 OpenID。').default(''),
     c2cMode: accessMode.default('allowlist'),
     c2cAllow: z.array(z.string()).default([]),
     groupMode: accessMode.default('disabled'),
     groupAllow: z.array(z.string()).default([]),
     commandMode: accessMode.default('open'),
     commandAllow: z.array(z.string()).default([]),
-  }).prefault({}),
+  }).prefault({}).transform(access => {
+    // Upgrades keep the former switch's behavior. Only the three-way mode is authoritative.
+    const permissionMode = access.permissionMode ?? (access.isolateRoles ? 'owner' : 'open');
+    return { ...access, permissionMode, isolateRoles: permissionMode !== 'open' };
+  }),
   media: z.object({
     enabled: z.boolean().default(true),
     maxMB: z.number().positive().max(200).default(20),
@@ -132,12 +145,15 @@ export class ConfigStore {
   }
 
   read(): BotConfig {
-    const raw = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : {};
+    const raw = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : { access: ownerOnly() };
     return this.effective(raw);
   }
 
   private effective(raw: unknown): BotConfig {
     const config = normalizePermissions(configSchema.parse(raw));
+    if (process.env.QQBOT_APPID && process.env.QQBOT_APPID !== config.appId) {
+      Object.assign(config.access, ownerOnly());
+    }
     config.appId = process.env.QQBOT_APPID || config.appId;
     config.appSecret = process.env.QQBOT_SECRET || config.appSecret;
     config.cwd = resolve(process.env.QQBOT_CWD || config.cwd);
@@ -149,14 +165,36 @@ export class ConfigStore {
     return config;
   }
 
+  // UI, QR binding and the offline CLI apply the same defaults. Existing bound
+  // bots keep their settings. Never infer an owner from an allowlist or a sender.
+  bindingPatch(patch: Record<string, unknown>, previous = this.read()): Record<string, unknown> {
+    if (patch.appId === undefined || patch.appId === previous.appId) return patch;
+    if (previous.appId) return { ...patch, access: { ...(patch.access as object), ownerId: '' } };
+    if (!patch.appId) return patch;
+    return { ...patch, nativeConversations: false,
+      access: { isolateRoles: true, ...(patch.access as object) } };
+  }
+
   private merge(patch: Record<string, unknown>): Record<string, unknown> {
     const raw = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : {};
+    if (!raw.appId && !patch.appId && !raw.access) raw.access = ownerOnly();
     const merged = { ...raw, ...patch };
+    if (process.env.QQBOT_APPID && !raw.appId && patch.appId === undefined) {
+      // Environment-only credentials still need a local scope for the owner.
+      merged.appId = process.env.QQBOT_APPID;
+      raw.access = { ...raw.access, ...ownerOnly() };
+      merged.access = raw.access;
+    }
     delete merged.autoCompact;
     delete merged.autoCompactThreshold;
     for (const key of ['access', 'media', 'vision', 'imageGeneration', 'sendFile', 'live']) {
       if (patch[key] && typeof patch[key] === 'object') merged[key] = { ...raw[key], ...patch[key] as object };
     }
+    const accessPatch = patch.access as Partial<BotConfig['access']> | undefined;
+    if (accessPatch?.isolateRoles !== undefined && accessPatch.permissionMode === undefined)
+      merged.access.permissionMode = accessPatch.isolateRoles ? 'owner' : 'open';
+    if (raw.appId && merged.appId !== raw.appId)
+      merged.access = { ...merged.access, ...ownerOnly() };
     const livePatch = patch.live as Partial<LiveConfig> | undefined;
     if (livePatch && typeof livePatch === 'object') {
       for (const provider of [...ttsProviders, 'sovits'] as const) {

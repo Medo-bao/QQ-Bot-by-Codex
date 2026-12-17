@@ -8,7 +8,13 @@ import { bundledImagePython } from './vision.ts';
 export type TurnImageSettings = BotConfig['imageGeneration'] & { autoSend: boolean; muteText?: boolean };
 
 // Keep per-turn execution hints separate from the thread prompt, so a change does not reset history.
-export function turnHints(output: string, imageGeneration: TurnImageSettings, maxMB: number): CodexInput {
+export function turnHints(output: string, imageGeneration: TurnImageSettings, maxMB: number, plainText = '', desktop = false): CodexInput {
+  if (/^(?:早[啊呀安]|早上好|中午好|下午好|晚上好|你好[呀啊]?|在吗|嗨|晚安|谢谢(?:你)?|辛苦了|hello|hi|good morning|thank you)[！!。？?~～\s]*$/i.test(plainText.trim()))
+    return { type: 'text', text: storageMessagePrefix + output + '\n日常问候直接回答即可。' };
+  // A transferred turn has the desktop's tools. Do not advertise bridge-only
+  // delivery tools there or let it send a second copy of the same file.
+  if (desktop) return { type: 'text', text: storageMessagePrefix + output + '\n本轮交付的文件请保存在上述目录。' +
+    (imageGeneration.imageOnly ? '生图、改图或发图时不预发进度配文。' : '') };
   const imageHint = imageGeneration.mode === 'api'
     ? `当前使用 OpenAI API 图片生成（${imageGeneration.model}）。用户要求生成或编辑图片时调用 qqbot_generate_image。尺寸按需填写 size，有指定参考图时传入本地 reference_image_path。以返回的 sent 确认 QQ 是否收到，若发送失败请说明并保留原图供重发。`
     : '当前选择 Codex 内置生图。生成或编辑图片时使用 image_gen.imagegen，尺寸和构图写入 prompt。参考图按工具定义选择。内置工具不可用时，请在会话中说明并等待用户切换生图方式。';

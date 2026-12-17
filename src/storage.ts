@@ -73,7 +73,28 @@ export class ConversationStorage {
     }
   }
 
-  async archive(client: CodexClient, target: ReplyTarget, threadId: string, full = false): Promise<void> {
+  // thread/inject_items restores model context but is absent from paginated
+  // UI history. Attach the saved QQ messages to the page containing the last
+  // pre-migration turn, even after new turns move it off the first page.
+  includeRestored(target: ReplyTarget, threadId: string, page: Awaited<ReturnType<typeof readConversation>>) {
+    const path = join(this.paths(target).directory, 'restored', segment(threadId) + '.json');
+    if (!existsSync(path)) return;
+    const saved: { threadId: string; afterTurnId: string | null; messages: ConversationMessage[] } =
+      JSON.parse(readFileSync(path, 'utf8'));
+    if (saved.threadId !== threadId || !Array.isArray(saved.messages)) throw new Error('接续记录与当前会话不匹配。');
+    const index = saved.afterTurnId ? page.turnIds.indexOf(saved.afterTurnId) : page.turnIds.length;
+    if (index < 0 || (!saved.afterTurnId && page.nextCursor)) return;
+    const ids = new Set(page.turnIds);
+    const messages = saved.messages.filter(m => m.turnId && !ids.has(m.turnId));
+    if (!messages.length) return;
+    const turns = [...new Set(messages.map(m => m.turnId!))];
+    const newer = new Set(page.turnIds.slice(0, index));
+    const start = page.messages.findIndex(m => m.turnId && newer.has(m.turnId));
+    page.messages.splice(start < 0 ? page.messages.length : start, 0, ...messages);
+    page.turnIds.splice(index, 0, ...turns.reverse());
+  }
+
+  async archive(client: CodexClient, target: ReplyTarget, threadId: string, full = false): Promise<number> {
     const directory = this.paths(target).history;
     mkdirSync(directory, { recursive: true });
     const path = join(directory, `${segment(threadId)}.json`);
@@ -84,12 +105,26 @@ export class ConversationStorage {
     const complete = full || existing.formatVersion !== formatVersion;
     const pages: ConversationMessage[][] = [];
     let cursor: string | undefined;
+    let lastActive = 0;
     do {
       const page = await readConversation(client, threadId, cursor);
+      if (!cursor) lastActive = page.lastActive;
+      this.includeRestored(target, threadId, page);
       pages.unshift(page.messages);
       cursor = complete ? page.nextCursor || undefined : undefined;
     } while (cursor);
-    const messages = [...new Map([...existing.messages, ...pages.flat()].map((message) => [message.id, message])).values()];
+    // A newly recognized relay question belongs before the already archived
+    // answer. Preserve other turns and any items absent from a partial read.
+    const turns = new Map<string, Map<string, ConversationMessage>>();
+    const unique = new Map([...existing.messages, ...pages.flat()].map(message => [message.id, message]));
+    for (const message of unique.values()) {
+      const key = message.turnId || message.id;
+      let entries = turns.get(key);
+      if (!entries) { entries = new Map(); turns.set(key, entries); }
+      entries.set(message.id, message);
+    }
+    const messages = [...turns.values()].flatMap(entries => [...entries.values()].sort((a, b) =>
+      (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER)));
     writeJson(path, { formatVersion, threadId, messages });
     const text = messages.map((message) => {
       const author = message.role === 'assistant' ? `QQ Bot${message.replyToName || message.replyToId ? ` → ${message.replyToName || message.replyToId}` : ''}`
@@ -97,5 +132,6 @@ export class ConversationStorage {
       return `## ${author}${message.role === 'user' && message.authorId ? ` (${message.authorId})` : ''}\n\n${message.text}\n`;
     }).join('\n');
     writeFileSync(join(directory, `${segment(threadId)}.md`), `# QQ Bot 会话记录\n\n${text}`, 'utf8');
+    return lastActive;
   }
 }

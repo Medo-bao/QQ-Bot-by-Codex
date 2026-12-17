@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import * as zlib from 'node:zlib';
 import { EnvHttpProxyAgent, request, type Dispatcher } from 'undici';
 import { maxRequestBytes, reduceHistoryMedia } from './history-media.ts';
-import { ModelNetworkHealth, transportCodes } from './network-health.ts';
+import { failedBeforeConnect, ModelNetworkHealth, transportCodes } from './network-health.ts';
 import type { Logger } from './types.ts';
 
 const upstream = 'https://chatgpt.com/backend-api/codex';
@@ -91,10 +91,21 @@ export async function openResponsesTransport(logger: Logger, dispatcher?: Dispat
       if (response.statusCode < 400) network.success(path, attempt, logger);
     } catch (error) {
       if (cancellation.signal.aborted) return;
-      if (!output.headersSent) network.failure(path, transportCodes(error)[0] || 'NETWORK', logger);
-      if (!output.headersSent) output.writeHead(502).end('Model connection failed');
-      else output.destroy();
+      if (output.headersSent) { output.destroy(); return; }
+      const codes = transportCodes(error);
+      network.failure(path, codes[0] || 'NETWORK', logger);
+      // On the private Codex-to-relay hop, 400 signals a terminal rejection.
+      // Codex retries even 424 at the stream layer, and 502 at two layers.
+      // Only end a known pre-connect failure here. Real upstream responses
+      // (including 400 and 5xx) pass through above without translation.
+      if (path === '/responses' && failedBeforeConnect(codes)) {
+        output.writeHead(400, { 'content-type': 'text/plain' }).end('Model connection failed (' + codes[0] + ')');
+      } else output.writeHead(502).end('Model connection failed');
     }
+  });
+  // Native openai can negotiate WebSockets first. 426 selects its HTTP fallback immediately.
+  server.on('upgrade', (_request, socket) => {
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
   });
   try {
     await new Promise<void>((resolve, reject) => {

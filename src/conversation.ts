@@ -1,4 +1,7 @@
+import { turnDurationMs } from './turn-timing.ts';
+import { modelFailureMessage } from './network-health.ts';
 import type { CodexClient } from './codex-client.ts';
+import { delegation, relayStamp } from './desktop-turn.ts';
 import { basename } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import { fileSendKind, localFilePath } from './media.ts';
@@ -17,7 +20,7 @@ export interface ConversationMessage {
   order?: number;
 }
 export interface ConversationFile { path: string; name: string; image: boolean; aliases?: string[]; }
-export interface ConversationActivity { id: string; turnId?: string; kind: string; label: string; detail: string; status: string; order?: number; }
+export interface ConversationActivity { id: string; turnId?: string; kind: string; label: string; detail: string; status: string; order?: number; durationMs?: number; }
 
 export function conversationActivity(item: any, interrupted = false): ConversationActivity | undefined {
   const status = ['inProgress', 'in_progress', 'running'].includes(item.status) ? 'running'
@@ -56,11 +59,12 @@ export function turnFailureMessage(message?: string): string {
   if (message && /^\s*\{\s*"detail"\s*:\s*"Bad Request"\s*\}\s*$/.test(message)) {
     return 'Codex 模型服务拒绝了本轮请求（HTTP 400）。可在「会话设置」中压缩历史后重试。';
   }
-  return message || 'Codex 执行失败。';
+  return modelFailureMessage(message || '') || 'Codex 执行失败。';
 }
 
 export function userMessage(id: string, content: any[]): ConversationMessage {
   let text = content.filter((item) => item.type === 'text' && !item.text.startsWith(storageMessagePrefix) && !item.text.startsWith(groupContextPrefix) && !item.text.startsWith(referenceMessagePrefix)).map((item) => item.text).join('\n');
+  text = text.replace(/^\[QQ Bot 同步 [a-f0-9-]{36}\]\r?\n/i, '');
   let scope: string | undefined; let authorId: string | undefined; let authorName: string | undefined;
   if (text.startsWith(qqMessagePrefix)) {
     const end = text.indexOf('\n');
@@ -101,6 +105,42 @@ export function userMessage(id: string, content: any[]): ConversationMessage {
     files: images.filter((item) => item.path).map((item) => ({ path: item.path, name: basename(item.path), image: true })) };
 }
 
+// Native desktop handoffs persist the user input as a tool receipt. Display
+// only the QQ question, excluding routing, group history and relay instructions.
+function relayedMessage(item: any) {
+  const prompt = (delegation(item)?.prompt ?? (item.type === 'userMessage' ? item.content?.[0]?.text : undefined));
+  if (typeof prompt !== 'string') return;
+  const body = prompt.replace(/\r\n/g, '\n');
+  const stamp = relayStamp.exec(body);
+  if (stamp && body.includes('本轮由 QQ Bot 自动回传。', stamp.index)) {
+    const question = body.slice(0, stamp.index);
+    const notes = body.slice(stamp.index + stamp[0].length);
+    const sender = notes.split('\n', 1)[0]!;
+    const header = sender.startsWith(qqMessagePrefix) || sender === localMessagePrefix.trimEnd() ? sender + '\n' : '';
+    const direct = [{ type: 'text', text: header + question }];
+    const paths = new Set<string>();
+    for (const match of notes.matchAll(/(?:^|\n\n)QQ 附件：[^\n]+\n本地路径：([^\n]+)/g)) {
+      direct.push({ type: 'text', text: match[0].trimStart() });
+      paths.add(match[1]!);
+    }
+    const pictures = [...notes.matchAll(/(?:^|\n\n)QQ 图片，请查看本机原图：([^\n]+)/g)]
+      .filter(match => paths.has(match[1]!)).map(match => ({ type: 'localImage', path: match[1] }));
+    return userMessage(item.id, [...direct, ...pictures]);
+  }
+  if (!/^\[QQ Bot · [a-f0-9-]{36}\]\r?\n/i.test(prompt)) return;
+  let text = prompt.replace(/\r\n/g, '\n').replace(/^[^\n]+\n\n?/, '');
+  if (text.startsWith(groupContextPrefix)) {
+    const after = text.indexOf('\n\n', groupContextPrefix.length);
+    if (after < 0) return;
+    text = text.slice(after + 2);
+  }
+  for (const end of [referenceMessagePrefix, storageMessagePrefix, '本轮由 QQ Bot 自动回传。', '</input>']) {
+    const boundary = text.indexOf('\n\n' + end);
+    if (boundary >= 0) text = text.slice(0, boundary);
+  }
+  return userMessage(item.id, [{ type: 'text', text }]);
+}
+
 export async function readConversation(client: CodexClient, threadId: string, cursor?: string, limit = 30) {
   const page = await client.call('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'full', ...(cursor ? { cursor } : {}) });
   const messages: ConversationMessage[] = [];
@@ -108,7 +148,8 @@ export async function readConversation(client: CodexClient, threadId: string, cu
   for (const turn of [...page.data].reverse()) {
     let sender: ConversationMessage | undefined;
     for (const [order, item] of (turn.items || []).entries()) {
-      if (item.type === 'userMessage') { sender = userMessage(item.id, item.content || []); messages.push({ ...sender, turnId: turn.id, order }); }
+      const input = relayedMessage(item) ?? (item.type === 'userMessage' ? userMessage(item.id, item.content || []) : undefined);
+      if (input) { sender = input; messages.push({ ...sender, turnId: turn.id, order }); }
       else if (item.type === 'agentMessage' && item.text) messages.push({ id: item.id, role: 'assistant', text: item.text, phase: item.phase, turnId: turn.id,
         order, replyToId: sender?.scope === 'group' ? sender.authorId : undefined, replyToName: sender?.scope === 'group' ? sender.authorName : undefined });
       const activity = conversationActivity(['reasoning', 'plan'].includes(item.type) ? { ...item, status: turn.status === 'inProgress' ? 'inProgress' : 'completed' } : item,
@@ -152,8 +193,16 @@ export async function readConversation(client: CodexClient, threadId: string, cu
       answer.files = [...files.values()];
     }
     if (turn.status === 'failed' && turn.error?.message) messages.push({ id: `error-${turn.id}`, role: 'assistant', text: `处理失败：${turnFailureMessage(turn.error.message)}`, phase: 'error', turnId: turn.id });
-    if (turn.status === 'interrupted') activities.push({ id: `interrupted-${turn.id}`, turnId: turn.id,
-      kind: 'turnStatus', status: 'interrupted', label: '本轮已中止', detail: '' });
+    const durationMs = turnDurationMs(turn);
+    // One summary per visible turn, even for plain answers with no tools.
+    if (turn.status === 'interrupted' || (durationMs !== undefined && messages.at(-1)?.turnId === turn.id)) {
+      const label = turn.status === 'interrupted' ? '本轮已中止' : turn.status === 'failed' ? '本轮失败' : '本轮已完成';
+      activities.push({ id: `${turn.status}-${turn.id}`, turnId: turn.id,
+        kind: 'turnStatus', status: turn.status, label, detail: '', durationMs });
+    }
   }
-  return { threadId, messages, activities, nextCursor: page.nextCursor || null, turnIds: page.data.map((turn: any) => turn.id) as string[] };
+  const last = page.data[0]; // turns/list is newest first, with Unix times in seconds.
+  const seconds = last?.completedAt ?? last?.startedAt;
+  const lastActive = typeof seconds === 'number' && seconds > 0 ? seconds * 1000 : 0;
+  return { threadId, messages, activities, lastActive, nextCursor: page.nextCursor || null, turnIds: page.data.map((turn: any) => turn.id) as string[] };
 }

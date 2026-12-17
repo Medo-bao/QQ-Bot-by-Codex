@@ -1,6 +1,6 @@
 {
   "name": "codex-qqbot",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "QQ private and group chat bridge for Codex, adapted from tencent-connect/dsh-qqbot.",
   "type": "module",
@@ -13,7 +13,9 @@
     "start": "node dist/cli.js",
     "test": "node --test tests/integration.test.mjs",
     "check:codex": "node scripts/check-codex.mjs",
-    "package:plugin": "node scripts/package-plugin.mjs"
+    "check:native": "node scripts/check-native.mjs",
+    "package:plugin": "node scripts/package-plugin.mjs",
+    "package:portable": "npm run build && node scripts/package-plugin.mjs --zip"
   },
   "engines": {
     "node": ">=22.13.0"

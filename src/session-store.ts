@@ -21,6 +21,21 @@ export const sessionSettingsSchema = z.object({
 }).partial().strict().transform(patch => patch.sandbox === 'danger-full-access'
   ? { ...patch, approvalPolicy: 'never' as const, approvalsReviewer: 'user' as const, networkAccess: 'enabled' as const } : patch);
 export type SessionSettings = z.infer<typeof sessionSettingsSchema>;
+export function sessionRole(config: BotConfig, scope: string, peerId: string) {
+  const { permissionMode, ownerId, permissionUsers, permissionGroups } = config.access;
+  if (!peerId || (scope !== 'c2c' && scope !== 'group')) return 'guest';
+  if (scope === 'c2c' && ownerId === peerId) return 'owner';
+  if (permissionMode === 'open') return 'configured';
+  if (permissionMode === 'allowlist' && (scope === 'group' ? permissionGroups : permissionUsers).includes(peerId)) return 'trusted';
+  return scope === 'group' ? 'group' : 'guest';
+}
+
+export function effectivePermissions(config: BotConfig, session: Parameters<typeof sessionPermissions>[1], scope: string, peerId: string) {
+  const role = sessionRole(config, scope, peerId);
+  return role === 'guest' || role === 'group'
+    ? { sandbox: 'read-only', approvalPolicy: 'never', approvalsReviewer: 'user', webSearch: 'disabled', networkAccess: false } as const
+    : sessionPermissions(config, session);
+}
 export function sessionPermissions(config: BotConfig, session: Pick<SessionSettings, 'sandbox' | 'approvalPolicy' | 'approvalsReviewer' | 'networkAccess' | 'webSearch'>) {
   return normalizePermissions({ sandbox: session.sandbox || config.sandbox, approvalPolicy: session.approvalPolicy || config.approvalPolicy,
     approvalsReviewer: session.approvalsReviewer || config.approvalsReviewer,
@@ -28,6 +43,9 @@ export function sessionPermissions(config: BotConfig, session: Pick<SessionSetti
 }
 export interface SavedSession extends Omit<SessionSettings, 'effort'> {
   name?: string;
+  // Records only bot-created desktop IDs. An existing isolated thread never changes home.
+  nativeThreadIds?: string[];
+  sidebarPending?: boolean;
   threadId?: string; effort?: string; activePreset?: string; activePrompt?: string;
   promptPolicyVersion?: number; previousThreadId?: string;
   contextUsage?: ContextUsage;

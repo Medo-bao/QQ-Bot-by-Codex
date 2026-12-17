@@ -45,7 +45,7 @@ async function main(): Promise<void> {
       const patch = JSON.parse(argument);
       try { await callService('configure', patch); }
       catch (error) {
-        if (['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code || '')) store.update(patch);
+        if (['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code || '')) store.update(store.bindingPatch(patch));
         else throw error;
       }
     }

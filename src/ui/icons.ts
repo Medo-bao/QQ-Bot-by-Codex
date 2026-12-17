@@ -1,5 +1,8 @@
 // Small, same-weight outline icons for the embedded and standalone surfaces.
 const paths = {
+  close: 'M6 6l12 12M6 18 18 6',
+  context: 'M20 12a8 8 0 1 1-8-8M15 4.6A8.1 8.1 0 0 1 19.4 9M12 8v4l3 1.8',
+  terminal: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm2 5 3 3-3 3m6 0h4',
   chat: 'M20.5 11.5a8.5 8.5 0 0 1-12.3 7.6L3 20.5l1.4-5a8.5 8.5 0 1 1 16.1-4Z',
   user: 'M16 7.3a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4.5 20.5a7.5 6 0 0 1 15 0',
   group: 'M13.5 8a3.8 3.8 0 1 1-7.6 0 3.8 3.8 0 0 1 7.6 0ZM2.5 20a7.2 5.7 0 0 1 14.4 0M16.6 4.7a3.7 3.7 0 0 1 0 6.6M18.4 15c2 .9 3.1 2.7 3.1 5',

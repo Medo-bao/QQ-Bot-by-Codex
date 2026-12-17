@@ -9,7 +9,11 @@ const directory = process.argv[3] === '-c' ? process.cwd() : process.argv[3];
 const turns = new Map();
 const loaded = new Map();
 const compactTimers = new Map();
-const historyPath = join(directory, 'thread-history.json');
+const nativeFixture = existsSync(join(directory, 'native-fixture')) &&
+  process.env.CODEX_HOME === join(process.env.QQBOT_DATA_DIR, 'native-home');
+const historyPath = join(directory, nativeFixture ? 'native-history.json' : 'thread-history.json');
+const sectionsFile = join(directory, 'sections.json');
+const sections = () => existsSync(sectionsFile) ? JSON.parse(readFileSync(sectionsFile, 'utf8')) : [];
 const histories = existsSync(historyPath) ? JSON.parse(readFileSync(historyPath, 'utf8')) : {};
 const saveHistory = () => writeFileSync(historyPath, JSON.stringify(histories));
 const waiting = new Map();
@@ -45,6 +49,17 @@ async function execute(threadId, turnId, input) {
   const text = input.filter((item) => item.type === 'text' && !item.text.startsWith('[QQ Bot 本轮文件目录]\n') && !item.text.startsWith('[QQ Bot 群聊上下文：') && !item.text.startsWith('[QQ Bot 引用上下文：')).map((item) => item.text).join('\n');
   const clock = await ask('currentTime/read', {});
   trace({ clock });
+  if (text.includes('relay-refused-probe')) {
+    const turn = histories[threadId].find(row => row.id === turnId);
+    turn.status = 'failed';
+    turn.completedAt = 1797400123;
+    turn.error = { message: 'Model connection failed (ECONNREFUSED)' };
+    saveHistory();
+    notify('error', { ...common, error: turn.error, willRetry: false });
+    notify('turn/completed', { threadId, turn });
+    turns.delete(threadId);
+    return;
+  }
   if (text.includes('auto-image-probe')) {
     const folder = join(process.env.CODEX_HOME, 'generated_images', threadId); mkdirSync(folder, { recursive: true });
     const file = join(folder, turnId + '.png'); writeFileSync(file, 'generated output fixture');
@@ -280,14 +295,17 @@ async function execute(threadId, turnId, input) {
   }
   const answer = citationAnswer || (generatedFile && text.includes('audio-only') ? '' : text.includes('auto-speak-check') ? '这是最终回复。'
     : generatedFile ? `Generated image: ![preview](<${generatedFile}>)` : process.env.QQBOT_FIXTURE_UI === '1'
-    ? text.includes('优先级') ? '可以，先按 **紧急程度** 和预计耗时安排优先级。\n\n工作资料会放在 `E:\\QQ\\storage`。\n\n| 事项 | 安排 |\n| --- | --- |\n| 今天需要完成 | 优先处理 |\n| 可以延后 | 稍后安排 |\n\n```js\nconst status = "ready";\n```\n\n- 先确认必须完成的工作\n- 再留出休息时间' : text.includes('render-safety-check') ? '<img src=x onerror="window.__qqInjected=true"><script>window.__qqInjected=true</script>' : '可以。我会先整理今天的安排，再标出需要你确认的事项。'
+    ? text.includes('优先级') ? '可以，先按 **紧急程度** 和预计耗时安排优先级。\n\n工作资料会放在 `C:\\Example\\storage`。\n\n| 事项 | 安排 |\n| --- | --- |\n| 今天需要完成 | 优先处理 |\n| 可以延后 | 稍后安排 |\n\n```js\nconst status = "ready";\n```\n\n- 先确认必须完成的工作\n- 再留出休息时间' : text.includes('render-safety-check') ? '<img src=x onerror="window.__qqInjected=true"><script>window.__qqInjected=true</script>' : '可以。我会先整理今天的安排，再标出需要你确认的事项。'
     : 'Codex fixture reply: ' + text.slice(0, 200));
   const turn = histories[threadId]?.find((item) => item.id === turnId);
   if (turn) { turn.items.push({ type: 'agentMessage', id: itemId, phase: 'final_answer', text: answer }); turn.status = 'completed'; saveHistory(); }
-  notify('item/started', { ...common, item: { type: 'agentMessage', id: itemId, phase: 'final_answer', text: '' } });
-  notify('item/agentMessage/delta', { ...common, itemId, delta: answer.slice(0, 10) });
-  notify('item/agentMessage/delta', { ...common, itemId, delta: answer.slice(10) });
-  notify('item/completed', { ...common, item: { type: 'agentMessage', id: itemId, phase: 'final_answer', text: answer } });
+  if (!text.includes('fixture-only-saved-answer')) {
+    notify('item/started', { ...common, item: { type: 'agentMessage', id: itemId, phase: 'final_answer', text: '' } });
+    notify('item/agentMessage/delta', { ...common, itemId, delta: answer.slice(0, 10) });
+    notify('item/agentMessage/delta', { ...common, itemId, delta: answer.slice(10) });
+    if (!text.includes('fixture-only-final-deltas'))
+      notify('item/completed', { ...common, item: { type: 'agentMessage', id: itemId, phase: 'final_answer', text: answer } });
+  }
   if (text.includes('hold-file-card')) {
     if (turn) { turn.status = 'inProgress'; saveHistory(); }
     await ask('item/tool/requestUserInput', { ...common, itemId: 'hold-file-card', questions: [{ id: 'files', question: '确认文件卡片', isOther: true, options: [] }] });
@@ -302,7 +320,7 @@ async function execute(threadId, turnId, input) {
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
   if (!message.method) { trace({ response: message }); waiting.get(message.id)?.(message.result); waiting.delete(message.id); return; }
-  trace(message);
+  trace(nativeFixture ? { ...message, desktopHome: process.env.CODEX_SQLITE_HOME, runtimeHome: process.env.CODEX_HOME } : message);
   const params = message.params || {};
   switch (message.method) {
     case 'initialize': result(message.id, { userAgent: 'fixture' }); break;
@@ -320,10 +338,35 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       histories[params.threadId].push({ id: 'origin-turn', status: 'completed', items: [] });
       saveHistory(); result(message.id, {}); break;
     }
+    case 'project/list': {
+      const file = join(directory, 'projects.json');
+      result(message.id, { data: existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [], nextCursor: null }); break;
+    }
+    case 'project/create': {
+      const project = { ...params, id: randomUUID() };
+      writeFileSync(join(directory, 'projects.json'), JSON.stringify([project]));
+      result(message.id, { project }); break;
+    }
+    case 'thread/metadata/update': result(message.id, {}); break;
+    case 'threadSection/list': result(message.id, { data: sections(), nextCursor: null }); break;
+    case 'threadSection/create': {
+      const section = { id: randomUUID(), name: params.name };
+      writeFileSync(sectionsFile, JSON.stringify([...sections(), section]));
+      result(message.id, { section }); break;
+    }
+    case 'thread/section/move': {
+      if (existsSync(join(directory, 'fail-move')) || !sections().some(section => section.id === params.sectionId)) {
+        send({ id: message.id, error: { code: -32000, message: 'fixture sidebar unavailable' } }); break;
+      }
+      result(message.id, {}); break;
+    }
     case 'thread/name/set': {
       writeFileSync(join(directory, 'thread-name.json'), JSON.stringify(params)); result(message.id, {}); break;
     }
     case 'thread/resume': {
+      if (nativeFixture && existsSync(join(directory, 'desktop-writer'))) {
+        send({ id: message.id, error: { code: -32000, message: 'Thread already has an active writer' } }); break;
+      }
       // Native Codex retains unsubscribed idle threads during a grace period.
       // Resuming a subscribed thread rejoins its existing configuration.
       if (!loaded.get(params.threadId)?.subscribed) loaded.set(params.threadId, { subscribed: true, settings: params });
@@ -334,6 +377,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'thread/loaded/list': result(message.id, { data: [...loaded.keys()], nextCursor: null }); break;
     case 'thread/turns/list': {
       const all = [...(histories[params.threadId] || [])].reverse();
+      const incoming = join(directory, 'desktop-turn.json');
+      if (nativeFixture && existsSync(incoming)) {
+        const row = JSON.parse(readFileSync(incoming, 'utf8'));
+        if (row.threadId === params.threadId) all.unshift(row.turn);
+      }
+      if (nativeFixture && existsSync(join(directory, 'native-busy'))) all.unshift({ id: 'manual', status: 'inProgress', items: [] });
       const start = Number(params.cursor || 0); const limit = params.limit || 30;
       result(message.id, { data: all.slice(start, start + limit), nextCursor: start + limit < all.length ? String(start + limit) : null, backwardsCursor: null }); break;
     }
@@ -343,7 +392,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       const complete = () => {
         const thread = loaded.get(params.threadId);
         const status = thread ? thread.subscribed ? 'unsubscribed' : 'notSubscribed' : 'notLoaded';
-        if (thread) thread.subscribed = false;
+        if (process.argv.includes('thread_unload_delay_secs=0')) loaded.delete(params.threadId);
+        else if (thread) thread.subscribed = false;
         result(message.id, { status });
       };
       if (delay) setTimeout(complete, delay); else complete();

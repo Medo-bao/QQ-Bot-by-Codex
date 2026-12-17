@@ -20,7 +20,7 @@ type Runtime = {
 
 export function localSpeechStatus() {
   // Only the daemon environment can change where executable code is loaded from.
-  const configured = process.env.QQBOT_SOVITS_ROOT?.trim() || (process.platform === 'win32' ? 'E:/DSH/gpt-sovits' : '');
+  const configured = process.env.QQBOT_SOVITS_ROOT?.trim();
   const directory = configured ? resolve(configured) : '';
   if (!directory || !existsSync(join(directory, ...runtimeEntry)) || !existsSync(join(directory, 'runtime', 'venv', 'Scripts', 'python.exe'))) {
     return { directory, available: false, voice: '' };

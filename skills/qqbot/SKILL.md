@@ -24,7 +24,13 @@ and enable `codex-qqbot` from the local marketplace, then open a new chat.
    Codex conversations. Optional GPT-Live speech uses a separate OpenAI API key.
 4. Start with `qqbot_start` if not already connected after binding. The user can
    send a message to the bot; `qqbot_status.observedPeers` then shows the QQ OpenID.
-   Add the intended user to `access.c2cAllow`. Group tasks also need group access
+   Add the intended user to `access.c2cAllow`. First binding enables role isolation
+   and private plugin storage. Only set `access.ownerId` to a complete verified private
+   OpenID explicitly chosen by the user. Never guess from list order or a suffix.
+   `access.permissionMode` is `owner` (primary private chat only), `allowlist` (also
+   `permissionUsers` for private chats and `permissionGroups` for whole groups)
+   or `open` (all admitted conversations). Only change these grants on an explicit request.
+   Private grants never follow a user into group chats. Group tasks also need group access
    plus permission for the initiating user. Default private access is allowlist
    and default group access is disabled. Only select `open` when the user asks.
 5. Check `qqbot_status.connected` and explain the exact current state. A saved
@@ -68,7 +74,8 @@ only messages actually delivered to the bot can be recovered. Authorized non-men
 messages remain context without triggering replies. Explicit resets clear recent
 context and preserve archived records.
 Group messages require an @mention by default. `/new`, `/compact`, `/model`, `/effort`,
-`/preset`, `/stop`, `/bot-status`, `/bot-help` and `/answer` work inside QQ. Codex approvals
+`/preset`, `/stop`, `/bot-status`, `/bot-help` and `/answer` work inside QQ. The original sender can use
+`/bot-retry` in the same chat to retry undelivered text without rerunning the task. Codex approvals
 and questions are delivered to QQ; QQ replies must come from the task's initiating
 user, using buttons or numbered/text replies. The authenticated local conversation
 window can also answer requests in its selected conversation. A timeout grants

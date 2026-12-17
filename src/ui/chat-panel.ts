@@ -1,7 +1,7 @@
+import { efforts } from './settings-fields.ts';
 import { icon } from './icons.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-const efforts: Record<string, string> = { minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高', ultra: '超高' };
 const modelName = (id: string) => id.replace(/^gpt-/i, 'GPT-');
 
 interface PanelActions {

@@ -14,13 +14,14 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { liveFixture } from './fixtures/live-server.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { ConfigStore, SessionStore, CodexClient, QQBridge, QQTransport, BotController, InteractionBroker, MediaStore, configSchema, callService, describeImage, dynamicTools, DesktopTasks,
+import { ConfigStore, SessionStore, ConversationStorage, syncDesktopSidebar, CodexClient, QQBridge, QQTransport, BotController, InteractionBroker, MediaStore, configSchema, callService, describeImage, dynamicTools, DesktopTasks,
   ReplyLimiter, replyPolicy, cacheMsgId, getCachedReplyIds, resolveReplyTarget, serviceAddress, BrowserAccess, downloadFile, GptLive, openResponsesTransport, reduceHistoryMedia } from '../dist/index.js';
 
 const quiet = { info() {}, warn() {}, error() {}, debug() {} };
 const fixture = resolve('tests/fixtures/codex-server.mjs');
 const temp = () => mkdtemp(join(tmpdir(), 'codex-qqbot-test-'));
 process.env.CODEX_HOME = await temp();
+delete process.env.CODEX_SQLITE_HOME;
 process.env.QQBOT_DATA_DIR = await temp();
 const requireTrace = (directory) => readFileSync(join(directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
 const waitFor = async (predicate) => {
@@ -193,6 +194,9 @@ test('GPT-SoVITS selects the installed local voice and uses the normal preview a
   const store = new ConfigStore(directory);
   const live = new GptLive(() => store.read().live);
   try {
+    delete process.env.QQBOT_SOVITS_ROOT;
+    assert.equal(store.publicConfig().live.sovits.directory, '');
+    assert.equal(store.publicConfig().live.sovits.available, false);
     process.env.QQBOT_SOVITS_ROOT = directory;
     store.update({ live: { enabled: true, provider: 'sovits', maxDurationSeconds: 5, sovits: { temperature: 0.8, idleMinutes: 4 } } });
     store.update({ live: { sovits: { topK: 15, topP: 0.85, speedFactor: 1.2, maxChars: 65 } } });
@@ -619,6 +623,28 @@ test('Desktop creation selects a local project, submits once and resumes trackin
   assert.ok(!desktop.calls.some(call => call.params?.tool === 'send_message_to_thread'));
 });
 
+test('Desktop dispatch returns a completed task with a delegation receipt but no echoed task marker', async t => {
+  const { desktopFixture } = await import('./fixtures/desktop-server.mjs');
+  const directory = await temp(), desktop = await desktopFixture(directory, { acknowledge: false });
+  const delivered = [];
+  const manager = new DesktopTasks(directory, quiet, async (_target, text) => delivered.push(text), () => true, () => true, () => fixture);
+  t.after(async () => { manager.close(); await desktop.close(); });
+  manager.attach(desktop.pipePath, desktop.owner);
+  const target = { scope: 'c2c', targetId: 'owner' };
+  const job = await manager.action(target, { action: 'dispatch', thread_id: 'desktop-alpha', prompt: 'test' });
+  const origin = JSON.parse(readFileSync(join(directory, 'desktop-origin.json'), 'utf8'));
+  const actual = desktop.threads.get('desktop-alpha').turns[0];
+  actual.status = 'completed';
+  actual.items = [{ type: 'functionCallOutput', id: 'ack', namespace: 'codex_app', name: 'send_message_to_thread',
+    output: { text: '<codex_delegation>\n<source_thread_id>' + origin.threadId + '</source_thread_id>\n<input>QQ Bot 任务 #' + job.id + '\nother text' } },
+    { type: 'agentMessage', id: 'final', phase: 'final_answer', text: 'task done' }];
+  await manager.poll(); await manager.poll();
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0], /task done/);
+  await assert.rejects(manager.action(target, { action: 'retry_delivery', job_id: job.id }), /没有待重试/);
+  assert.equal(delivered.length, 1);
+});
+
 test('Desktop dispatch identifies concurrent turns and fairly polls blocked targets', { timeout: 10000 }, async t => {
   const { desktopFixture } = await import('./fixtures/desktop-server.mjs');
   const options = { acknowledge: false, beforeDispatch(thread) {
@@ -1034,6 +1060,110 @@ test('Browser page reads and login checks use desktop CUA, preserve tabs, route 
   } finally { for (const [key, value] of Object.entries(routingEnvironment)) if (value === undefined) delete process.env[key]; else process.env[key] = value; }
 });
 
+test('Turn durations survive history reads, exclude ongoing turns and appear in idle QQ status without model calls', async () => {
+  const directory = await temp(), store = new ConfigStore(directory), qq = new FakeQQ();
+  const config = store.update({ appId: 'timing', appSecret: 'fixture-secret', cwd: directory, codexCommand: fixture, codexArgs: [directory],
+    access: { c2cMode: 'open', groupMode: 'open', permissionMode: 'owner', ownerId: 'alice' } });
+  const sessions = new SessionStore(directory);
+  sessions.set('timing:c2c:alice', { threadId: 'private' });
+  sessions.set('timing:group:team', { threadId: 'group' });
+  const turn = (id, fields) => ({ id, status: 'completed', ...fields, items: [
+    { id: 'user-' + id, type: 'userMessage', content: [{ type: 'text', text: 'question' }] },
+    { id: 'reply-' + id, type: 'agentMessage', text: 'reply', phase: 'final_answer' },
+  ] });
+  await writeFile(join(directory, 'thread-history.json'), JSON.stringify({
+    private: [
+      turn('missing', {}), turn('invalid', { startedAt: 13, completedAt: 12, durationMs: -1 }),
+      turn('running', { status: 'inProgress', startedAt: 12, durationMs: 1200 }),
+      turn('failed', { status: 'failed', startedAt: 12, completedAt: 14, error: { message: 'test error' } }),
+      turn('zero', { durationMs: 0 }),
+      turn('timed', { startedAt: 12, completedAt: 165, durationMs: 154320 }),
+    ],
+    group: [turn('stopped', { status: 'interrupted', startedAt: 25, completedAt: 3690 })],
+  }));
+  const bridge = new QQBridge(config, directory, qq, new CodexClient(config, quiet), quiet);
+  const controller = new BotController(store, quiet);
+  await bridge.start(); controller.bridge = bridge;
+  try {
+    const page = await controller.conversation('c2c', 'alice');
+    assert.deepEqual(page.activities.filter(a => a.kind === 'turnStatus').map(a => [a.turnId, a.durationMs]),
+      [['failed', 2000], ['zero', 0], ['timed', 154320]]);
+    assert.equal(page.messages.at(-1).text, 'reply', 'duration never changes reply text');
+    await bridge.handleMessage(message('/bot-status'));
+    assert.match(qq.messages.at(-1).text, /上一轮用时 2 分 34 秒/);
+    await bridge.handleMessage(message('/bot-status', 'group', 'team'));
+    assert.match(qq.messages.at(-1).text, /上一轮用时 1 小时 1 分 5 秒（已中止）/);
+    assert.doesNotMatch(qq.messages.at(-1).text, /OpenID|alice|question/);
+    assert.equal(qq.messages.length, 2);
+    const trace = requireTrace(directory);
+    assert.ok(!trace.some(e => e.method === 'turn/start'));
+    const lastRead = trace.filter(e => e.method === 'thread/turns/list').at(-1);
+    assert.equal(lastRead.params.limit, 1);
+    assert.equal(lastRead.params.itemsView, 'notLoaded');
+  } finally { await bridge.close(); }
+});
+
+test('A refused model dependency has one bounded retry, keeps upstream errors intact and recovers on a new request', async () => {
+  const agent = new MockAgent(); agent.disableNetConnect();
+  const upstream = agent.get('https://chatgpt.com');
+  const relay = await openResponsesTransport(quiet, agent);
+  const route = { path: '/backend-api/codex/responses', method: 'POST' };
+  const post = () => fetch(relay.url + '/responses', { method: 'POST', body: '{}' });
+  try {
+    for (let i = 0; i < 2; i++) upstream.intercept(route).replyWithError(Object.assign(new Error('private'), { code: 'ECONNREFUSED' }));
+    upstream.intercept(route).reply(200, 'back');
+    const refused = await post();
+    assert.equal(refused.status, 400, 'a local refusal must be terminal for the Codex stream retry loop');
+    assert.equal(await refused.text(), 'Model connection failed (ECONNREFUSED)');
+    assert.equal(relay.network.snapshot()[0].count, 2);
+    assert.equal(await (await post()).text(), 'back');
+    assert.ok(relay.network.snapshot()[0].recoveredAt);
+    upstream.intercept(route).reply(502, 'real upstream error');
+    const failed = await post();
+    assert.equal(failed.status, 502);
+    assert.equal(await failed.text(), 'real upstream error');
+    agent.assertNoPendingInterceptors();
+  } finally { relay.close(); await agent.close(); }
+});
+
+test('QQ hides local relay URLs, reports a failed turn once and restores the current thread time on restart', async () => {
+  const directory = await temp(), qq = new FakeQQ();
+  const config = configSchema.parse({ appId: 'relay', cwd: directory, codexCommand: fixture, codexArgs: [directory],
+    access: { c2cMode: 'open' }, streaming: false });
+  const open = () => new QQBridge(config, directory, qq, new CodexClient(config, quiet), quiet);
+  let bridge = open();
+  try {
+    await bridge.start();
+    await bridge.handleMessage(message('relay-refused-probe'));
+    const session = bridge.status().sessions[0];
+    assert.equal(qq.messages.length, 1);
+    assert.match(qq.messages[0].text, /连接被拒绝.*代理/);
+    assert.doesNotMatch(qq.messages[0].text, /127\.0\.0\.1|private-relay|424|400|ECONNREFUSED/);
+    assert.equal(qq.messages[0].text, '处理失败：' + session.lastError);
+    const file = join(session.storage.history, session.threadId + '.json');
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).messages.at(-1).text, qq.messages[0].text);
+    await bridge.close();
+    const fixtureHistory = join(directory, 'thread-history.json');
+    const data = JSON.parse(await readFile(fixtureHistory, 'utf8'));
+    data[session.threadId].unshift({ id: 'old', status: 'failed', completedAt: 1797300123, items: [],
+      error: { message: 'unexpected status 502 Bad Gateway: Model connection failed, url: http://127.0.0.1:8888/private-relay/responses' } });
+    const saved = new SessionStore(directory);
+    saved.set('relay:group:restored', { threadId: 'new-thread', previousThreadId: 'old-thread' });
+    data['new-thread'] = [];
+    data['old-thread'] = [{ id: 'original', status: 'completed', startedAt: 1797100123, items: [] }];
+    await writeFile(fixtureHistory, JSON.stringify(data));
+    bridge = open();
+    await bridge.start();
+    const sessions = bridge.status().sessions;
+    assert.equal(sessions.find(s => s.peerId === 'alice').lastActive, 1797400123000);
+    assert.equal(sessions.find(s => s.peerId === 'restored').lastActive, 1797100123000);
+    const history = JSON.parse(await readFile(file, 'utf8'));
+    assert.match(history.messages.find(m => m.turnId === 'old').text, /网络或代理/);
+    assert.doesNotMatch(JSON.stringify(history), /private-relay/);
+    assert.equal(qq.messages.length, 1, 'restoring the history never resubmits the failed message');
+  } finally { await bridge.close(); }
+});
+
 test('QQ network health separates the model catalog, recovers early connect failures and never replays an uncertain POST', async () => {
   const agent = new MockAgent(); agent.disableNetConnect();
   const upstream = agent.get('https://chatgpt.com');
@@ -1242,6 +1372,16 @@ test('QQ → real JSONL child process: isolation, streaming, approvals, question
     const passiveReplies = qq.messages.length;
     await bridge.handleMessage(passiveContextImage);
     assert.equal(qq.messages.length, passiveReplies, 'receiving an ordinary group attachment never starts a reply');
+    await bridge.handleMessage({ ...message('<@bot> 早上好', 'group', 'team', 'bob'), botMention: '<@bot> ' });
+    const greeting = requireTrace(directory).find(item => item.method === 'turn/start' && currentText(item).includes('早上好'));
+    assert.ok(!greeting.params.input.some(input => input.type === 'localImage'));
+    assert.doesNotMatch(currentText(greeting), /<@bot>/);
+    assert.doesNotMatch(JSON.stringify(greeting.params.input), /末尾线索|第二位成员补充资料|qqbot_browser|本地路径：/);
+    assert.equal(groupContext(greeting).messages.find(item => item.id === passiveContextImage.contextId).files[0].path, undefined);
+    await bridge.handleMessage(message('帮我画一张新图', 'group', 'team', 'bob'));
+    const newDrawing = requireTrace(directory).find(item => item.method === 'turn/start' && currentText(item).includes('帮我画一张新图'));
+    assert.deepEqual(groupContext(newDrawing).messages, [], 'both sides of a delivered conversation already exist in the thread');
+    assert.ok(!newDrawing.params.input.some(item => item.type === 'localImage'));
     await bridge.handleMessage(message('read ordinary previous image without quoting', 'group', 'team', 'bob'));
     const ordinaryTurn = requireTrace(directory).find(item => item.method === 'turn/start' && currentText(item).includes('read ordinary previous image'));
     const ordinaryFile = groupContext(ordinaryTurn).messages.find(item => item.id === passiveContextImage.contextId).files[0];
@@ -1600,6 +1740,549 @@ test('QQ → real JSONL child process: isolation, streaming, approvals, question
   cancel.abort(); await rejected;
 });
 
+test('Desktop relay follows only the marked QQ turn after an ambiguous submission', async () => {
+  const { relayDesktopTurn } = await import('../dist/index.js');
+  let sends = 0, marker;
+  const thread = { id: 'chat', kind: 'codex', hostId: 'local', status: { type: 'idle' } };
+  const app = { async call(method, params) {
+    if (method === 'send_message_to_thread') {
+      sends++;
+      marker = params.prompt;
+      assert.ok(marker.startsWith('question\n\n[QQ 消息 · '));
+      assert.doesNotMatch(marker, /[a-f0-9]{8}-[a-f0-9-]{27}|\[QQ Bot · /i);
+      assert.equal(params.threadId, thread.id);
+      throw new Error('lost response');
+    }
+    const manual = { id: 'manual', status: 'completed', items: [
+      { type: 'userMessage', content: [{ type: 'text', text: 'question' }] },
+      { type: 'agentMessage', id: 'private', text: 'manual desktop text' }] };
+    return { thread, turns: marker ? [manual, { id: 'matched', status: 'completed', items: [
+      { type: 'userMessage', content: [{ type: 'text', text: marker }] },
+      { type: 'agentMessage', id: 'answer', phase: 'final_answer', text: 'QQ response' },
+    ] }] : [{ id: 'baseline', status: 'completed', items: [] }] };
+  }};
+  const events = [];
+  await relayDesktopTurn(app, { threadId: 'origin', turnId: 'trusted' }, { call: async () => ({ data: [] }) },
+    thread.id, [{ type: 'text', text: 'question' }], new AbortController().signal, event => events.push(event), () => {});
+  assert.equal(sends, 1);
+  assert.deepEqual(events.map(e => e.method), ['turn/started', 'item/completed', 'turn/completed']);
+  assert.equal(events[1].params.item.text, 'QQ response');
+  assert.doesNotMatch(JSON.stringify(events), /manual desktop text/);
+});
+
+test('Desktop relay identifies a scoped Codex delegation receipt without forwarding unrelated output', async () => {
+  const { relayDesktopTurn } = await import('../dist/index.js');
+  let sends = 0, reads = 0, marker;
+  const thread = { id: 'chat', kind: 'codex', hostId: 'local', status: { type: 'idle' } };
+  const app = { async call(method, params) {
+    if (method === 'send_message_to_thread') {
+      sends++;
+      marker = params.prompt;
+      return {};
+    }
+    if (params.includeOutputs) { reads++; assert.ok(params.maxOutputCharsPerItem <= 256); }
+    const receipt = (id, source, tag) => ({ id, status: 'completed', items: [
+      { type: 'functionCallOutput', id: 'call-' + id, name: 'send_message_to_thread', namespace: 'codex_app',
+        ...params.includeOutputs && { output: { text: '<codex_delegation>\n  <source_thread_id>' + source +
+          '</source_thread_id>\n  <input>' + tag + '\nprivate prompt', truncated: true } } },
+      { type: 'agentMessage', id: 'response-' + id, phase: 'final_answer', text: id },
+    ] });
+    return { thread, turns: marker ? [receipt('wrong origin', 'manual', marker),
+      receipt('old receipt', 'origin', marker.replace(/\d{4}-\d{2}-\d{2}/, '2000-01-02')),
+      receipt('answer', 'origin', marker)] : [{ id: 'baseline', status: 'completed', items: [] }] };
+  }};
+  const events = [];
+  await relayDesktopTurn(app, { threadId: 'origin', turnId: 'trusted' }, { call: async () => ({ data: [] }) },
+    thread.id, [{ type: 'text', text: 'question' }], AbortSignal.timeout(3000), event => events.push(event), () => {});
+  assert.equal(sends, 1);
+  assert.equal(reads, 1);
+  assert.equal(events[1].params.item.text, 'answer');
+  assert.doesNotMatch(JSON.stringify(events), /wrong origin|old receipt|private prompt/);
+});
+
+test('Quoted QQ mentions survive XML-escaped desktop previews and native history without confusing literal entities', async () => {
+  const { relayDesktopTurn } = await import('../dist/index.js');
+  const thread = { id: 'group', kind: 'codex', hostId: 'local', status: { type: 'idle' } };
+  const question = '<@group-bot> A & B < C > D\n' + '<&>'.repeat(40) + ' &lt; "测试"';
+  const xml = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+  for (const offline of [false, true]) {
+    let submitted, sends = 0, previewReads = 0, nativeReads = 0;
+    const rows = (limit, full) => {
+      const turn = (id, origin, input) => {
+        const raw = '<codex_delegation>\n  <source_thread_id>' + origin + '</source_thread_id>\n  <input>' +
+          xml(input) + '</input>\n</codex_delegation>';
+        const output = full ? raw : limit ? { text: raw.slice(0, limit), truncated: limit < raw.length } : undefined;
+        return { id, status: 'completed', items: [
+          { type: 'functionCallOutput', namespace: 'codex_app', name: 'send_message_to_thread', id: id + '-input', output },
+          { type: 'agentMessage', phase: 'final_answer', id: id + '-reply', text: id },
+        ] };
+      };
+      return [turn('unrelated', 'manual', submitted), turn('literal', 'origin', submitted.replace('&lt;', '<')),
+        turn('correct', 'origin', submitted)];
+    };
+    const events = [];
+    const app = { async call(method, params) {
+      if (method === 'send_message_to_thread') { submitted = params.prompt; sends++; return {}; }
+      if (!submitted) return { thread, turns: [{ id: 'baseline', status: 'completed', items: [] }] };
+      if (offline) throw new Error('socket closed');
+      if (params.includeOutputs) previewReads++;
+      return { thread, turns: rows(params.includeOutputs ? params.maxOutputCharsPerItem : 0, false) };
+    } };
+    const native = { async call() { nativeReads++; return { data: offline ? rows(0, true) : [] }; } };
+    await relayDesktopTurn(app, { threadId: 'origin', turnId: 'trusted' }, native, thread.id,
+      [{ type: 'text', text: question }], AbortSignal.timeout(3000), e => events.push(e), () => {});
+    assert.equal(sends, 1);
+    assert.equal(previewReads, offline ? 0 : 1);
+    assert.equal(nativeReads, 1);
+    assert.equal(events[0].params.turn.id, 'correct');
+    assert.deepEqual(events.filter(e => e.method === 'item/completed').map(e => e.params.item.text), ['correct']);
+  }
+});
+
+test('Desktop relay checks older items and recovers a full native answer after a desktop outage without resubmitting', async () => {
+  const { relayDesktopTurn } = await import('../dist/index.js');
+  for (const offline of [false, true]) {
+    const thread = { id: 'desktop', hostId: 'local', kind: 'codex', status: { type: 'idle' } };
+    const events = [];
+    let marker, sends = 0, reads = 0;
+    const receipt = (tag, source = 'origin') => ({ id: 'call', type: 'functionCallOutput', name: 'send_message_to_thread',
+      namespace: 'codex_app', output: '<codex_delegation>\n  <source_thread_id>' + source + '</source_thread_id>\n  <input>' + tag + '\n\ntext</input>\n</codex_delegation>' });
+    const answer = { type: 'agentMessage', id: 'answer', phase: 'final_answer', text: 'exact response' };
+    const app = { async call(method, params) {
+      if (method === 'send_message_to_thread') {
+        sends++; marker = params.prompt;
+        if (offline) throw new Error('pipe closed after accepting the message');
+        return {};
+      }
+      if (!marker) return { thread, turns: [{ id: 'before', status: 'completed', items: [] }] };
+      if (offline) throw new Error('desktop disconnected');
+      if (params.itemCursor) {
+        reads++;
+        const first = receipt(marker);
+        if (!params.includeOutputs) delete first.output;
+        return params.itemCursor === 'middle'
+          ? { threadId: thread.id, turnId: 'matched', items: [{ type: 'reasoning' }], nextItemCursor: 'earliest' }
+          : { threadId: thread.id, turnId: 'matched', items: [{ type: 'contextCompaction' }, first] };
+      }
+      if (params.turnLimit > 1) throw new Error('Thread history exceeds the read size limit.');
+      return { thread, turns: [{ id: 'matched', status: 'completed', items: [answer], nextItemCursor: 'middle' }] };
+    }};
+    const native = { async call(method) {
+      assert.equal(method, 'thread/turns/list');
+      return { data: offline ? [
+        { id: 'manual', status: 'completed', items: [receipt(marker, 'someone-else'), { ...answer, text: 'wrong answer' }] },
+        { id: 'matched', status: 'completed', items: [receipt(marker), answer] },
+      ] : [] };
+    }};
+    await relayDesktopTurn(app, { threadId: 'origin', turnId: 'trusted' }, native, thread.id, [{ type: 'text', text: 'question' }],
+      AbortSignal.timeout(3000), event => events.push(event), () => {});
+    assert.equal(sends, 1);
+    if (!offline) assert.ok(reads >= 3);
+    assert.deepEqual(events.filter(e => e.method === 'item/completed').map(e => e.params.item.text), ['exact response']);
+    assert.equal(events.at(-1).params.turn.id, 'matched');
+    assert.doesNotMatch(JSON.stringify(events), /wrong answer/);
+  }
+});
+
+test('A desktop writer and direct QQ turns share incremental context, attachment receipts and actual rollout usage', { timeout: 20000 }, async () => {
+  const directory = await temp(), qq = new FakeQQ();
+  const config = configSchema.parse({ appId: 'shared', cwd: directory, codexCommand: fixture, codexArgs: [directory],
+    nativeConversations: true, sandbox: 'danger-full-access', approvalPolicy: 'never', streaming: false, showToolResults: true,
+    access: { groupMode: 'open', c2cAllow: ['alice'], permissionMode: 'open' }, model: 'fixture-model', effort: 'medium', historyLimit: 4 });
+  const group = text => message(text, 'group', 'shared-team', 'alice');
+  const open = () => new QQBridge(config, directory, qq, new CodexClient(config, quiet), quiet);
+  const turns = () => requireTrace(directory).filter(row => row.method === 'turn/start');
+  await writeFile(join(directory, 'native-fixture'), '');
+  let bridge = open();
+  const current = () => bridge.status().sessions[0];
+  await bridge.start();
+  try {
+    await bridge.handleMessage(group('起始问题'));
+    const { threadId, storage } = current();
+    const path = join(process.env.CODEX_HOME, 'sessions', threadId + '.jsonl');
+    const stats = (used, offset = 0) => JSON.stringify({ type: 'event_msg', timestamp: new Date(Date.now() + offset).toISOString(),
+      payload: { type: 'token_count', info: { last_token_usage: { total_tokens: used }, model_context_window: 258400 } } }) + '\n';
+    await mkdir(storage.attachments, { recursive: true });
+    const file = join(storage.attachments, '原图.png');
+    await writeFile(file, 'image fixture');
+    const passive = { ...group('只补充一次的摄影方案'), shouldAnswer: false };
+    await bridge.handleMessage(passive);
+    bridge.groupContext.attach(passive.target, passive.contextId, [{ path: file, name: '原图.png', contentType: 'image/png' }]);
+    const writerLock = join(directory, 'desktop-writer');
+    await writeFile(writerLock, '');
+    let dispatch, received, sends = 0;
+    const thread = { id: threadId, kind: 'codex', hostId: 'local', status: { type: 'idle' } };
+    bridge.sidebar.writer = async () => ({ caller: { threadId: 'origin', turnId: 'trusted' }, app: {
+      close() {}, async call(method, args) {
+        if (method === 'send_message_to_thread') {
+          dispatch = args; sends++;
+          received = { id: 'matched', status: 'completed', items: [
+            { type: 'functionCallOutput', id: 'receipt', namespace: 'codex_app', name: method,
+              output: '<codex_delegation>\n<source_thread_id>origin</source_thread_id>\n<input>' +
+                args.prompt.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') + '</input>\n</codex_delegation>' },
+            { type: 'contextCompaction', id: 'compact', status: 'completed' },
+            { type: 'commandExecution', id: 'cmd', status: 'completed', command: 'private command', aggregatedOutput: 'private data' },
+            { type: 'agentMessage', id: 'final', phase: 'final_answer', text: '照片已分析' },
+          ] };
+          await writeFile(join(directory, 'desktop-turn.json'), JSON.stringify({ threadId, turn: received }));
+          await appendFile(path, JSON.stringify({ type: 'compacted' }) + '\n' + stats(112934) +
+            JSON.stringify({ type: 'response_item', payload: { data: 'x'.repeat(340000) } }) + '\n');
+          return { accepted: true };
+        }
+        return { thread, turns: received ? [received] : [{ id: 'before', status: 'completed', items: [] }] };
+      },
+    } });
+    const question = '刚才那张照片怎么样？\n请点评构图 <A & B> 与字面量 &lt;';
+    await bridge.handleMessage({ ...group('<@bot> ' + question), botMention: '<@bot> ', senderName: '小白' });
+    assert.equal(current().lastError, undefined);
+    assert.equal(sends, 1);
+    assert.equal(dispatch.model, 'fixture-model'); assert.equal(dispatch.thinking, 'medium');
+    assert.equal(dispatch.prompt.split('\n\n')[0], question);
+    assert.ok(dispatch.prompt.includes('QQ 图片，请查看本机原图：' + file));
+    assert.ok(dispatch.prompt.includes(passive.text)); assert.ok(!dispatch.prompt.includes('起始问题'));
+    assert.doesNotMatch(dispatch.prompt, /\[QQ Bot · |currentMessageId/);
+    assert.equal(qq.messages.filter(m => m.text === '照片已分析').length, 1);
+    assert.ok(!qq.messages.some(m => /private command|private data/.test(m.text)));
+    assert.equal(current().contextUsage.usedTokens, 112934);
+    assert.ok(!current().contextUsage.stale);
+    assert.equal(current().contextOperation.status, 'completed');
+    const archived = JSON.parse(await readFile(bridge.storage.historyFile(group('').target, threadId), 'utf8')).messages;
+    const entry = archived.find(row => row.id === 'receipt');
+    assert.equal(entry.text, question); assert.equal(entry.authorName, '小白'); assert.equal(entry.authorId, 'alice');
+    assert.equal(entry.files.length, 0);
+    await rm(writerLock);
+    await bridge.handleMessage(group('再看刚才那张照片'));
+    assert.ok(!turns().at(-1).params.input.some(p => p.type === 'localImage'), 'the desktop already received this picture');
+    assert.equal(groupContext(turns().at(-1)).messages.at(-1).files[0].path, file);
+    const snapshot = { phase: 'idle', assigned: true, updated: 1 };
+    bridge.sidebar.snapshot = async () => ({ project: 'project', sessions: new Map([[threadId, snapshot]]) });
+    await appendFile(path, stats(22222, 1000) + '{"type":"compacted"}\n');
+    await bridge.refreshDesktop(true);
+    assert.equal(current().contextUsage.stale, true);
+    await appendFile(path, stats(33333, 2000));
+    await bridge.refreshDesktop(true);
+    assert.equal(current().contextUsage.stale, true, 'idle refreshes do not re-open unchanged histories');
+    snapshot.updated++;
+    await bridge.refreshDesktop(true);
+    assert.equal(current().contextUsage.usedTokens, 33333);
+    assert.ok(!current().contextUsage.stale);
+    await bridge.handleMessage(group('/bot-status'));
+    assert.match(qq.messages.at(-1).text, /33333 \/ 258400 Tokens/);
+    await bridge.close();
+    await appendFile(path, stats(44444, 3000));
+    bridge = open(); await bridge.start();
+    assert.equal(current().contextUsage.usedTokens, 44444, 'startup replaces the persisted pre-desktop measurement');
+    await bridge.handleMessage(group('早安'));
+    assert.ok(!JSON.stringify(turns().at(-1).params.input).includes(passive.text));
+    assert.ok(!JSON.stringify(turns().at(-1).params.input).includes('照片已分析'));
+    await bridge.handleMessage(group('回顾之前的“摄影方案”'));
+    assert.ok(groupContext(turns().at(-1)).messages.some(item => item.id === passive.contextId));
+    const overflow = { ...group('原文开始' + '长内容'.repeat(4000) + '原文末尾'), shouldAnswer: false };
+    await bridge.handleMessage(overflow);
+    await appendFile(path, stats(250000, 4000));
+    bridge.sidebar.snapshot = async () => ({ project: 'project', sessions: new Map([[threadId, { ...snapshot, updated: 3 }]]) });
+    await bridge.refreshDesktop(true);
+    const quoteText = '精确引用'.repeat(800);
+    await bridge.handleMessage({ ...group('提取这段话'), reference: { key: 'exact', text: quoteText } });
+    const bounded = groupContext(turns().at(-1)).messages;
+    assert.ok(JSON.stringify(bounded).length <= 2000);
+    assert.match(bounded.find(m => m.id === overflow.contextId).text, /^原文开始[\s\S]+完整内容见本群存档[\s\S]+原文末尾$/);
+    assert.equal(referenceContext(turns().at(-1)).text, quoteText);
+    const records = (await readFile(join(storage.directory, 'group-messages.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(records.find(m => m.id === overflow.contextId).text, overflow.text);
+    await bridge.handleMessage(group('/new'));
+    await bridge.handleMessage(group('回顾之前的“摄影方案”'));
+    assert.ok(!JSON.stringify(turns().at(-1).params.input).includes(passive.text), 'reset is an archive search boundary');
+  } finally { await bridge.close(); }
+});
+
+test('Failed QQ answers retain just the unsent chunks for the original sender across a restart', async () => {
+  const directory = await temp();
+  const config = configSchema.parse({ appId: 'outbox', cwd: directory, codexCommand: fixture, codexArgs: [directory],
+    textChunkLimit: 100, streaming: false, access: { c2cMode: 'open', groupMode: 'open' } });
+  const first = new FakeQQ(), next = new FakeQQ();
+  const make = qq => new QQBridge(config, directory, qq, new CodexClient(config, quiet), quiet);
+  let bridge = make(first);
+  const post = (text, sender = 'alice') => bridge.handleMessage(message(text, 'group', 'team', sender));
+  const realSend = first.sendMarkdown.bind(first);
+  let attempt = 0, failed;
+  first.sendMarkdown = async (target, text) => {
+    if (++attempt === 2) { failed = text; throw new Error('offline'); }
+    return realSend(target, text);
+  };
+  try {
+    await bridge.start();
+    await post('fixture-only-final-deltas ' + 'q'.repeat(120));
+    assert.match(bridge.status().sessions[0].lastError, /bot-retry/);
+    assert.equal(first.messages.length, 1);
+    assert.ok(failed);
+    await bridge.close();
+    bridge = make(next);
+    await bridge.start();
+    await post('/bot-retry', 'bob');
+    assert.match(next.messages.at(-1).text, /没有你可补发/);
+    const offset = next.messages.length;
+    await post('/bot-retry');
+    assert.equal(next.messages[offset].text, failed);
+    assert.equal(next.messages[offset].target.replyUserId, 'alice');
+    await post('/bot-retry');
+    assert.match(next.messages.at(-1).text, /没有你可补发/);
+    assert.equal(requireTrace(directory).filter(r => r.method === 'turn/start').length, 1);
+    const before = next.messages.length;
+    await bridge.handleMessage(message('fixture-only-saved-answer'));
+    assert.equal(next.messages.length, before + 1);
+    assert.equal(next.messages.at(-1).text, 'Codex fixture reply: fixture-only-saved-answer');
+    assert.equal(requireTrace(directory).filter(r => r.method === 'turn/start').length, 2);
+  } finally { await bridge.close(); }
+});
+
+test('Independent history restores QQ turns at the right page boundary once, scoped to a peer', async () => {
+  const root = await temp(), store = new ConversationStorage(root, { appId: 'first' });
+  const peer = { scope: 'group', targetId: 'one' };
+  const directory = join(store.paths(peer).directory, 'restored');
+  await mkdir(directory, { recursive: true });
+  const messages = ['a', 'b'].flatMap(turnId => ['user', 'assistant'].map(role => ({ id: turnId + role, role, turnId })));
+  const save = (afterTurnId) => writeFile(join(directory, 'chat.json'), JSON.stringify({ threadId: 'chat', afterTurnId, messages }));
+  await save('before');
+  const page = { messages: [{ turnId: 'before' }, { turnId: 'after' }], turnIds: ['after', 'before'], nextCursor: 'older' };
+  store.includeRestored({ ...peer, targetId: 'two' }, 'chat', page);
+  assert.equal(page.messages.length, 2);
+  store.includeRestored(peer, 'chat', page);
+  store.includeRestored(peer, 'chat', page);
+  assert.deepEqual(page.turnIds, ['after', 'b', 'a', 'before']);
+  assert.deepEqual(page.messages.map(m => m.turnId), ['before', 'a', 'a', 'b', 'b', 'after']);
+  const empty = { messages: [], turnIds: [], nextCursor: 'older' };
+  store.includeRestored(peer, 'chat', empty);
+  assert.equal(empty.messages.length, 0);
+  await save(null);
+  store.includeRestored(peer, 'chat', empty);
+  assert.equal(empty.messages.length, 0);
+  empty.nextCursor = null;
+  store.includeRestored(peer, 'chat', empty);
+  assert.deepEqual(empty.messages, messages);
+});
+
+test('Fresh pairing never grants owner rights by list order, group or mismatched sender', async () => {
+  const directory = await temp();
+  const store = new ConfigStore(directory);
+  const controller = new BotController(store, quiet);
+  assert.equal(store.read().access.permissionMode, 'owner');
+  store.update({ streaming: false }); // settings can be saved before linking a bot
+  await controller.configure({ appId: 'first' });
+  assert.equal(store.read().access.isolateRoles, true);
+  assert.equal(store.read().access.permissionMode, 'owner');
+  assert.equal(store.read().nativeConversations, false, 'new installs keep QQ history independent of the desktop');
+  await assert.rejects(controller.configure({ nativeConversations: true }), /独立会话/);
+  assert.equal(store.read().nativeConversations, false);
+  assert.deepEqual(store.bindingPatch({ appId: 'replacement', access: { ownerId: 'old' } }).access, { ownerId: '' });
+  assert.equal(store.bindingPatch({ appId: 'first', nativeConversations: false }).nativeConversations, false);
+  const config = store.update({ cwd: directory, codexCommand: fixture, codexArgs: [directory], sandbox: 'danger-full-access',
+    access: { ownerId: 'alice', c2cMode: 'open', c2cAllow: ['bob','alice'], groupMode: 'open' }, nativeConversations: false });
+  const qq = new FakeQQ(), bridge = new QQBridge(config, directory, qq, new CodexClient(config, quiet), quiet);
+  try {
+    await bridge.start();
+    await bridge.handleMessage(message('unauthorized', 'c2c', 'alice', 'bob'));
+    assert.equal(bridge.status().sessions.length, 0);
+    await bridge.handleMessage(message('owner'));
+    await bridge.handleMessage(message('guest', 'c2c', 'bob', 'bob'));
+    await bridge.handleMessage(message('group', 'group', 'team', 'alice'));
+    const peers = bridge.status().sessions;
+    assert.deepEqual(peers.map(p => p.role), ['owner', 'guest', 'group']);
+    assert.deepEqual(peers.map(p => p.permissions.sandbox), ['danger-full-access', 'read-only', 'read-only']);
+    const calls = requireTrace(directory).filter(t => t.method === 'thread/start');
+    for (const c of calls.slice(1)) {
+      assert.equal(c.params.config['features.shell_tool'], false);
+      assert.equal(c.params.config.web_search, 'disabled');
+      assert.ok(!c.params.dynamicTools.some(t => t.name === 'qqbot_send_file'));
+    }
+    await bridge.handleMessage(message('/reset', 'group', 'team', 'alice'));
+    assert.equal(bridge.status().sessions[2].threadId, peers[2].threadId);
+    await bridge.handleMessage(message('/model other', 'c2c', 'bob', 'bob'));
+    assert.equal(bridge.status().sessions[1].model, peers[1].model);
+    assert.equal(requireTrace(directory).filter(t => t.method === 'turn/start').length, 3);
+  } finally { await bridge.close(); await controller.stop(); }
+});
+
+test('QQ permission modes independently scope private and group grants, restore old chats and clear grants on rebind', async () => {
+  const directory = await temp(), store = new ConfigStore(directory);
+  assert.equal(configSchema.parse({ access: { isolateRoles: true } }).access.permissionMode, 'owner');
+  assert.equal(configSchema.parse({ access: { isolateRoles: false } }).access.permissionMode, 'open');
+  const config = store.update({ appId: 'roles', cwd: directory, streaming: false, codexCommand: fixture,
+    codexArgs: [directory], sandbox: 'danger-full-access', access: { isolateRoles: true, ownerId: 'alice',
+      c2cMode: 'allowlist', c2cAllow: ['alice', 'bob', 'charlie'], groupMode: 'allowlist', groupAllow: ['bob', 'team'] } });
+  const qq = new FakeQQ(), client = new CodexClient(config, quiet), controller = new BotController(store, quiet);
+  const bridge = new QQBridge(config, directory, qq, client, quiet);
+  const grant = access => controller.configure({ access });
+  const peers = () => bridge.status().sessions;
+  const roles = () => peers().map(s => s.role);
+  const send = (id, scope = 'c2c', sender = id) => bridge.handleMessage(message('hello', scope, id, sender));
+  await bridge.start();
+  controller.bridge = bridge; controller.connected = true;
+  try {
+    await send('alice'); await send('bob'); await send('charlie');
+    await send('bob', 'group', 'alice'); await send('team', 'group', 'bob');
+    assert.deepEqual(roles(), ['owner', 'guest', 'guest', 'group', 'group']);
+    const ids = peers().map(s => s.threadId);
+    const stale = store.publicConfig().access;
+    await grant({ permissionMode: 'allowlist', permissionUsers: [' bob ', 'bob', '', 'blocked'], permissionGroups: ['team'] });
+    assert.deepEqual(store.read().access.permissionUsers, ['bob', 'blocked']);
+    assert.deepEqual(roles(), ['owner', 'trusted', 'guest', 'group', 'trusted']);
+    assert.deepEqual(peers().map(s => s.permissions.sandbox), ['danger-full-access','danger-full-access','read-only','read-only','danger-full-access']);
+    await assert.rejects(controller.configure({ access: { ownerId: 'bob' }, accessBaseline: stale }), /重新读取/);
+    await assert.rejects(controller.configure({ access: { permissionMode: 'open' }, accessAppId: 'other' }), /机器人已更改/);
+    await assert.rejects(grant({ permissionMode: 'unknown' }));
+    await send('bob');
+    assert.equal(peers()[1].lastError, undefined);
+    assert.ok(requireTrace(directory).some(entry => entry.launch?.includes('thread_unload_delay_secs=0')));
+    assert.equal(requireTrace(directory).filter(item => item.method === 'thread/resume').at(-1).params.sandbox, 'danger-full-access');
+    await grant({ permissionUsers: [], permissionGroups: [] });
+    await send('bob');
+    const restricted = requireTrace(directory).filter(item => item.method === 'thread/resume').at(-1).params;
+    assert.equal(restricted.sandbox, 'read-only');
+    assert.equal(restricted.config['features.shell_tool'], false);
+    assert.deepEqual(roles(), ['owner', 'guest', 'guest', 'group', 'group']);
+    await grant({ permissionMode: 'open' });
+    assert.equal(store.read().access.isolateRoles, false);
+    assert.deepEqual(roles(), ['owner', 'configured', 'configured', 'configured', 'configured']);
+    const count = requireTrace(directory).filter(item => item.method === 'turn/start').length;
+    await send('blocked'); await send('other', 'group', 'bob'); await send('alice', 'c2c', 'bob');
+    assert.equal(requireTrace(directory).filter(item => item.method === 'turn/start').length, count);
+    await grant({ permissionMode: 'owner' });
+    assert.deepEqual(roles(), ['owner', 'guest', 'guest', 'group', 'group']);
+    assert.deepEqual(peers().map(s => s.threadId), ids);
+    assert.ok(peers().every(s => !s.lastError && !s.busy && !s.queued));
+    assert.equal(qq.closed, undefined);
+  } finally { await controller.stop(); }
+  await grant({ permissionMode: 'allowlist', permissionUsers: ['bob'], permissionGroups: ['team'] });
+  await controller.configure({ appId: 'new-bot' });
+  const reset = store.read().access;
+  assert.equal(reset.permissionMode, 'owner');
+  assert.equal(reset.ownerId, '');
+  assert.deepEqual([reset.permissionUsers, reset.permissionGroups], [[], []]);
+});
+
+test('Desktop sidebar uses the window section ID, avoids duplicate items and never grabs the parent project', async () => {
+  const caller = { threadId: 'origin', turnId: 'completed' };
+  const origin = { caller: async () => caller };
+  const target = { source: 'codex', hostId: 'local', threadId: 'native' };
+  const folder = join(await temp(), 'QQ Bot');
+  const sections = [], writes = [];
+  const projects = [{ hostId: 'local', projectKind: 'local', projectId: 'workspace', path: resolve(folder, '..') }];
+  const client = { async call(method, args, by) {
+    assert.deepEqual(by, caller);
+    if (method === 'list_threads') return { sections, threads: [{ id: 'native', hostId: 'local', projectId: 'workspace' }] };
+    if (method === 'list_projects') return { projects };
+    writes.push([method, args]);
+    if (method === 'create_sidebar_section') sections.push({ name: args.name, sectionId: 'window-id', itemKeys: [] });
+    if (method === 'move_thread_to_sidebar_section') {
+      sections[0].itemKeys.push('codex:thread:local:' + args.threadId);
+      return args;
+    }
+  }};
+  await syncDesktopSidebar(client, origin, 'QQ Bot');
+  await syncDesktopSidebar(client, origin, 'QQ Bot', 'native', folder);
+  await syncDesktopSidebar(client, origin, 'QQ Bot', 'native', folder);
+  assert.deepEqual(writes, [['create_sidebar_section', { name: 'QQ Bot' }],
+    ['move_thread_to_sidebar_section', { ...target, sectionId: 'window-id' }]]);
+  projects.push({ hostId: 'local', projectKind: 'local', projectId: 'exact', path: folder });
+  await syncDesktopSidebar(client, origin, 'QQ Bot', 'native', folder);
+  assert.deepEqual(writes.at(-1), ['move_thread_to_project', { ...target, projectId: 'exact' }]);
+  sections.push({ name: 'QQ Bot', sectionId: 'unrelated', itemKeys: [] });
+  await assert.rejects(syncDesktopSidebar(client, origin, 'QQ Bot', 'native', folder), /唯一定位/);
+  assert.equal(writes.length, 3);
+});
+
+test('Native QQ sidebar groups chats, preserves isolated contexts and resumes only the mapped desktop thread', { timeout: 18000 }, async () => {
+  const directory = await temp();
+  const config = configSchema.parse({ appId: 'native', cwd: directory, codexCommand: fixture, codexArgs: [directory],
+    access: { c2cMode: 'open', groupMode: 'open' }, streaming: false, taskFeedback: false, sandbox: 'read-only' });
+  assert.equal(config.nativeConversations, false);
+  const trace = () => readFileSync(join(directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const nativeCalls = method => trace().filter(item => item.method === method && item.desktopHome === process.env.CODEX_HOME);
+  const saved = key => new SessionStore(directory).get('native:' + key);
+  const qq = new FakeQQ();
+  const open = () => new QQBridge(config, directory, qq, new CodexClient(config, quiet), quiet);
+  let bridge = open();
+  await writeFile(join(directory, 'native-fixture'), '');
+  await bridge.start();
+  try {
+    await bridge.handleMessage(message('legacy'));
+    const old = saved('c2c:alice').threadId;
+    assert.ok(old);
+    assert.equal(nativeCalls('thread/start').length, 0);
+    bridge.applyThreadSettings({ ...config, nativeConversations: true });
+    await bridge.handleMessage(message('still isolated'));
+    assert.equal(saved('c2c:alice').threadId, old);
+    assert.equal(saved('c2c:alice').nativeThreadIds, undefined);
+    await bridge.manageSession('group', 'team', 'rename', { name: '摄影' });
+    await writeFile(join(directory, 'fail-move'), '');
+    const group = text => message(text, 'group', 'team', 'owner');
+    await bridge.handleMessage(group('first native'));
+    const id = saved('group:team').threadId;
+    assert.ok(id && id !== old);
+    assert.deepEqual(saved('group:team').nativeThreadIds, [id]);
+    assert.equal(saved('group:team').sidebarPending, true);
+    assert.match(bridge.status().sessions.find(item => item.threadId === id).sidebarError, /fixture sidebar/);
+    assert.equal(qq.messages.filter(item => item.target.scope === 'group').length, 1);
+    assert.equal(nativeCalls('turn/start').length, 1);
+    const runtimeHome = nativeCalls('thread/start')[0].runtimeHome;
+    assert.equal(runtimeHome, join(process.env.QQBOT_DATA_DIR, 'native-home'));
+    for (const name of ['sessions', 'archived_sessions', 'generated_images', 'thread-writer-locks']) {
+      assert.equal(await realpath(join(runtimeHome, name)), await realpath(join(process.env.CODEX_HOME, name)));
+    }
+    assert.ok(trace().some(item => item.launch?.includes('thread_unload_delay_secs=0')));
+    assert.equal(nativeCalls('thread/start')[0].params.sandbox, 'read-only');
+    assert.equal(nativeCalls('thread/start')[0].params.config['memories.use_memories'], false);
+    assert.equal(nativeCalls('thread/unsubscribe').at(-1).params.threadId, id);
+    await bridge.close();
+    await rm(join(directory, 'fail-move'));
+    bridge = open();
+    await bridge.start();
+    assert.equal(saved('group:team').sidebarPending, undefined);
+    assert.equal(nativeCalls('thread/name/set').at(-1).params.name, '群聊 · 摄影');
+    assert.equal(nativeCalls('turn/start').length, 1, 'restoring sidebar must not replay a QQ message');
+    const [section] = JSON.parse(await readFile(join(directory, 'sections.json'), 'utf8'));
+    assert.equal(section.name, 'QQ Bot');
+    await writeFile(join(directory, 'sections.json'), JSON.stringify([{ ...section, name: '聊天' }]));
+    await bridge.handleMessage(message('private', 'c2c', 'team', 'team'));
+    const other = saved('c2c:team').threadId;
+    assert.ok(other && other !== id);
+    assert.equal(nativeCalls('thread/name/set').at(-1).params.name, '私聊 · team');
+    assert.deepEqual(nativeCalls('thread/section/move').at(-1).params, { threadId: other, sectionId: section.id });
+    assert.equal(nativeCalls('threadSection/create').length, 1);
+    assert.equal(nativeCalls('project/create').length, 1);
+    const [project] = JSON.parse(await readFile(join(directory, 'projects.json'), 'utf8'));
+    assert.equal(project.name, 'QQ Bot');
+    assert.deepEqual(nativeCalls('thread/metadata/update').at(-1).params, { threadId: other, projectId: project.id });
+    bridge.applyThreadSettings({ ...config, nativeConversations: false });
+    await writeFile(join(directory, 'native-busy'), '');
+    await bridge.handleMessage(group('do not take over'));
+    assert.match(bridge.status().sessions.find(item => item.threadId === id).lastError, /正在 Codex/);
+    assert.equal(nativeCalls('turn/start').length, 2);
+    await rm(join(directory, 'native-busy'));
+    await bridge.handleMessage(group('resume existing'));
+    assert.equal(nativeCalls('thread/resume').at(-1).params.threadId, id);
+    assert.equal(nativeCalls('turn/start').at(-1).params.threadId, id);
+    assert.equal(nativeCalls('thread/start').length, 2);
+    const before = qq.messages.length;
+    bridge.client.desktop().emitNotification({ method: 'item/completed', params: { threadId: id, turnId: 'manual',
+      item: { type: 'agentMessage', id: 'desktop', phase: 'final_answer', text: 'private desktop message' } } });
+    await bridge.manageSession('group', 'team', 'rename', { name: '风景' });
+    assert.equal(nativeCalls('thread/name/set').at(-1).params.name, '群聊 · 风景');
+    assert.equal(qq.messages.length, before);
+    await bridge.handleMessage(group('/new'));
+    await bridge.handleMessage(group('isolated again'));
+    assert.equal(saved('group:team').previousThreadId, id);
+    assert.equal(bridge.status().sessions.find(item => item.scope === 'group').native, false);
+    assert.equal(nativeCalls('turn/start').length, 3);
+    const jobs = new DesktopTasks(directory, quiet, async () => {}, () => true);
+    try {
+      await assert.rejects(jobs.dispatch(group('').target, id, 'loop'), /QQ 聊天/);
+      await assert.rejects(jobs.read(other), /QQ 聊天/);
+    } finally { jobs.close(); }
+  } finally { await bridge.close(); }
+});
+
 test('QQ interim replies reach the original chat before the final answer without tool logs, duplicates or image captions', { timeout: 15000 }, async () => {
   const directory = await temp();
   const config = configSchema.parse({ appId: 'interim', cwd: directory, codexCommand: fixture, codexArgs: [directory],
@@ -1846,6 +2529,8 @@ test('Active QQ tasks survive global settings saves, preserve queued messages an
     const launchedBeforeSave = requireTrace(directory).filter(item => item.launch).length;
     const second = bridge.handleMessage(message('queued settings message', 'group', 'team', 'bob'));
     await waitFor(() => bridge.status().sessions[0].queued === 2);
+    await assert.rejects(controller.configure({ access: { permissionMode: 'owner' } }), /权限变更涉及/);
+    assert.equal(store.read().access.permissionMode, 'open');
     const state = await controller.configure({ ...store.publicConfig(), model: 'fixture-model', sandbox: 'danger-full-access' });
     assert.equal(state.sessions[0].threadId, before.threadId);
     assert.equal(state.sessions[0].busy, true);
@@ -1956,6 +2641,9 @@ test('Context reset and compaction report progress, retain settings and recover 
     assert.match(failedCommand.detail, /FINAL FAILURE: preserved error at the end/);
     assert.ok(failedCommand.detail.length <= 4000);
     assert.ok(warnings.some(text => text.includes('FINAL FAILURE: preserved error at the end')), 'runtime logs retain the actual failure reason');
+    const warning = warnings.find(text => text.includes('QQ tool failed: commandExecution'));
+    assert.match(warning, /exit 1/);
+    assert.doesNotMatch(warning, /[\r\n]|fixture-command|PASS: preceding output/);
     await bridge.manageSession('group', 'team', 'rename', { name: '群聊名称' });
     await bridge.manageSession('group', 'team', 'configure', { prompt: 'exclusive-role', model: 'fixture-model', sandbox: 'danger-full-access' });
     await bridge.handleMessage(group('history with saved settings'));
@@ -2220,7 +2908,9 @@ test('Downloads retry one transient connection failure within one deadline, reta
     if (request.url === '/missing') { response.writeHead(404); response.end('missing'); return; }
     if (request.url === '/large') { response.setHeader('content-length', 500); response.end(Buffer.alloc(500)); return; }
     response.setHeader('content-type', 'image/png');
-    if (request.url === '/cut') { response.writeHead(200); response.write('partial'); setTimeout(() => response.destroy(), 10); return; }
+    // FIN before the last HTTP chunk yields UND_ERR_SOCKET. An abrupt destroy
+    // races with a TCP reset on Windows, so exercise that cause separately.
+    if (request.url === '/cut') { response.writeHead(200); response.write('partial'); setTimeout(() => response.socket?.end(), 10); return; }
     response.end('download-fixture');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -2233,6 +2923,14 @@ test('Downloads retry one transient connection failure within one deadline, reta
       throw new TypeError('fetch failed', { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) });
     }
     if (key === '/certificate') throw new TypeError('fetch failed', { cause: Object.assign(new Error('certificate has expired'), { code: 'CERT_HAS_EXPIRED' }) });
+    if (key === '/cut-reset') return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from('partial'));
+        setTimeout(() => controller.error(new TypeError('terminated', {
+          cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+        })), 10);
+      },
+    }));
     return originalFetch(input, options);
   };
   try {
@@ -2251,6 +2949,11 @@ test('Downloads retry one transient connection failure within one deadline, reta
     await assert.rejects(downloadFile(base + '/missing', directory, 1), /HTTP 404/); assert.equal(attempts.get('/missing'), 1);
     await assert.rejects(downloadFile(base + '/large', directory, 0.0001), /大小上限/);
     await assert.rejects(downloadFile(base + '/cut', directory, 1), /127\.0\.0\.1.*UND_ERR_SOCKET/);
+    assert.equal(attempts.get('/cut'), 1);
+    await assert.rejects(downloadFile(base + '/cut-reset', directory, 1), /127\.0\.0\.1.*terminated.*ECONNRESET/);
+    await assert.rejects(media.inputs([{ url: base + '/cut-reset', filename: 'partial.png', content_type: 'image/png', size: 32 }], directory),
+      /127\.0\.0\.1.*terminated.*ECONNRESET/);
+    assert.equal(attempts.get('/cut-reset'), 2, 'neither path retries partial media');
     assert.deepEqual((await readdir(directory)).sort(), kept, 'failed transfers leave no partial files or extra successful downloads');
     for (const [format, bytes] of Object.entries(formats)) {
       const filename = format + '.png'; let actual;
@@ -2308,6 +3011,12 @@ test('Tencent SDK uses actual HTTP/WebSocket QQ frames; media inputs and outgoin
     }
     else if (request.url === '/v2/groups/gif-retry/messages' && requests.at(-1).body.msg_id === 'rejected-by-qq') {
       response.writeHead(400).end(JSON.stringify({ message: 'msgid已经过期,不能回复' }));
+    }
+    else if (request.url === '/v2/groups/text-expired/messages' && requests.at(-1).body.msg_id === 'too-old') {
+      response.writeHead(400).end(JSON.stringify({ message: 'msgid已经过期,不能回复' }));
+    }
+    else if (request.url === '/v2/groups/text-busy/messages' && requests.filter(r => r.path === request.url).length === 1) {
+      response.writeHead(400).end(JSON.stringify({ message: '系统繁忙，请稍后重试' }));
     }
     else if (rejectBroadcastTail && requests.at(-1).body.markdown?.content === '乙'.repeat(100)) {
       rejectBroadcastTail = false;
@@ -2493,6 +3202,9 @@ test('Tencent SDK uses actual HTTP/WebSocket QQ frames; media inputs and outgoin
     event('GROUP_AT_MESSAGE_CREATE', { author: { member_openid: 'alice' }, group_openid: 'team', content: '<@fixture-app> <@all> explicit application mention' });
     await waitFor(() => messages.length === 12);
     assert.deepEqual(messages.slice(-5).map(item => item.shouldAnswer), [false, true, true, false, true], 'everyone mentions stay in history without triggering a response unless the bot is also addressed');
+    assert.equal(messages.at(-1).text, '<@all> explicit application mention', 'the SDK already removed the appId, leaving everyone intact');
+    assert.equal(messages.at(-1).botMention, undefined);
+    assert.equal(messages.at(-2).botMention, undefined);
     const settings = new ConfigStore(directory);
     settings.update({ replyToEveryone: true });
     qqConfig.replyToEveryone = new ConfigStore(directory).read().replyToEveryone;
@@ -2508,6 +3220,20 @@ test('Tencent SDK uses actual HTTP/WebSocket QQ frames; media inputs and outgoin
     event('GROUP_AT_MESSAGE_CREATE', { author: { member_openid: 'alice' }, group_openid: 'team', content: '<@all> <@!bot> direct mention still works' });
     await waitFor(() => messages.length === 18);
     assert.deepEqual(messages.slice(-2).map(item => item.shouldAnswer), [false, true]);
+    event('GROUP_AT_MESSAGE_CREATE', { author: { member_openid: 'alice' }, group_openid: 'team', content: '<@group-bot-id> 早安' });
+    event('GROUP_AT_MESSAGE_CREATE', { author: { member_openid: 'alice' }, group_openid: 'team', content: '<@other> <@!bot> 早安' });
+    await waitFor(() => messages.length === 20);
+    assert.equal(messages.at(-2).botMention, '<@group-bot-id> ');
+    assert.equal(messages.at(-1).botMention, undefined, 'a leading mention of a different member remains part of the question');
+    event('GROUP_AT_MESSAGE_CREATE', { author: { member_openid: 'bob' }, group_openid: 'team',
+      content: '  <@group-bot-id> 这是什么', mentions: [{ scope: 'single', is_you: true }],
+      message_scene: { ext: ['ref_msg_idx=quote=='] } });
+    event('GROUP_AT_MESSAGE_CREATE', { author: { member_openid: 'bob' }, group_openid: 'team',
+      content: '<@other> 这是别人的消息', mentions: [{ scope: 'single', member_openid: 'other', is_you: false }] });
+    await waitFor(() => messages.length === 22);
+    assert.equal(messages.at(-2).botMention, '<@group-bot-id> ');
+    assert.equal(messages.at(-2).reference.key, 'quote==');
+    assert.equal(messages.at(-1).botMention, undefined);
     const song = join(directory, '原始音频.MP3'); await writeFile(song, 'mp3-fixture');
     const picture = join(directory, 'preview.png'); await writeFile(picture, 'picture-fixture');
     const nativeVoice = join(directory, 'native.silk'); await writeFile(nativeVoice, 'voice-fixture');
@@ -2561,6 +3287,13 @@ test('Tencent SDK uses actual HTTP/WebSocket QQ frames; media inputs and outgoin
     assert.equal(gifRetry[0].body.file_type, 1);
     assert.equal(gifRetry[1].body.msg_id, 'rejected-by-qq');
     assert.equal(gifRetry[2].body.msg_id, undefined);
+    cacheMsgId('group', 'text-expired', 'too-old', Date.now(), 'alice');
+    cacheMsgId('group', 'text-expired', 'wrong-user', Date.now(), 'bob');
+    cacheMsgId('group', 'text-expired', 'fresh', Date.now(), 'alice');
+    await qq.sendMarkdown({scope:'group',targetId:'text-expired',msgId:'too-old',replyUserId:'alice'}, 'retry');
+    assert.deepEqual(requests.filter(r => r.path === '/v2/groups/text-expired/messages').map(r => r.body.msg_id), ['too-old','fresh']);
+    await qq.sendMarkdown({scope:'group',targetId:'text-busy'}, 'retry busy');
+    assert.equal(requests.filter(r => r.path === '/v2/groups/text-busy/messages').length, 2);
     assert.deepEqual(gifRetry[2].body.media, gifRetry[1].body.media);
   } finally {
     qq.close();
@@ -2592,7 +3325,7 @@ test('Actual MCP stdio discovery and shared service setup page preserve credenti
   await writeFile(desktopConfigPath, desktopConfig);
   await writeFile(join(directory, 'sessions.json'), JSON.stringify({ 'saved-app:c2c:alice': { threadId: 'history-thread', prompt: 'old-private-role' }, 'saved-app:group:team': { prompt: 'group-role' } }));
   await writeFile(join(directory, 'thread-history.json'), JSON.stringify({ 'history-thread': Array.from({ length: 31 }, (_, index) => ({
-    id: 'history-turn-' + index, status: index === 30 ? 'interrupted' : 'completed', items: [
+    id: 'history-turn-' + index, status: index === 30 ? 'interrupted' : 'completed', durationMs: 350 + index * 1000, items: [
       { id: 'history-user-' + index, type: 'userMessage', content: [{ type: 'text', text: `<from>\nuser: Alice\n</from>\n\n<message>\nhistory question ${index}\n</message>` }] },
       { id: 'history-secret-' + index, type: 'reasoning', text: 'must-not-display' },
       { id: 'history-summary-' + index, type: 'reasoning', summary: ['**历史公开摘要**\n\n核对问题 ' + index], content: ['must-not-display-raw'] },
@@ -2703,6 +3436,8 @@ test('Actual MCP stdio discovery and shared service setup page preserve credenti
     assert.ok(history.structuredContent.activities.some(item => item.detail.includes('历史公开摘要')));
     assert.doesNotMatch(JSON.stringify(history.structuredContent), /must-not-display/, 'historical reasoning only exposes public summary fields');
     const older = await client.callTool({ name: 'qqbot_ui', arguments: { action: 'session', payload: { scope: 'c2c', target_id: 'alice', action: 'history', cursor: history.structuredContent.nextCursor } } });
+    assert.equal(history.structuredContent.activities.find(a => a.kind === 'turnStatus' && a.turnId === 'history-turn-30').durationMs, 30350);
+    assert.equal(older.structuredContent.activities.find(a => a.kind === 'turnStatus').durationMs, 350);
     assert.equal(older.structuredContent.messages[0].text, 'history question 0');
     const otherHistory = await client.callTool({ name: 'qqbot_ui', arguments: { action: 'session', payload: { scope: 'group', target_id: 'team', action: 'history' } } });
     assert.deepEqual(otherHistory.structuredContent.messages, []);

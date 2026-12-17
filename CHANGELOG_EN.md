@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2 - 2026-12-17
+
+- Keep QQ conversations and role instructions separate from desktop projects. Use Project conversations to create a desktop chat or send a task to an existing one.
+- Choose primary-only, custom-list or open access and grant local permissions to private chats and groups separately.
+- Send only new group context and load older images on demand. Improve network recovery and let the original sender retry undelivered text with `/bot-retry`.
+- Refine session settings, general settings and the narrow-window composer. Show the duration of each recorded turn above the reply and in `/bot-status` when idle.
+- Build a portable package with `npm.cmd run package:portable`. Set `QQBOT_SOVITS_ROOT` to use a local GPT-SoVITS installation.
+
 ## 0.1.1 - 2026-12-15
 
 - Start a Codex conversation in a local project and submit its first task. New tasks and follow-ups use a dedicated QQ Bot source, so the desktop app no longer attributes them to the chat that opened the plugin.

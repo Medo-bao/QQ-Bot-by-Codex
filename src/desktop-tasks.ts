@@ -1,12 +1,15 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { writeJson } from './config.ts';
+import { SessionStore } from './session-store.ts';
 import { DesktopOrigin } from './desktop-origin.ts';
+import { QQDeliveryError } from './pending-replies.ts';
 import { DesktopAppClient } from './desktop-app-client.ts';
+import { completeDesktopTurn, matchDesktopTurn, oversizedHistory, readDesktopPage } from './desktop-turn.ts';
 import { openRolloutStream, resolveRollout } from './rollout.ts';
 import type { Logger, ReplyTarget } from './types.ts';
 
@@ -23,10 +26,10 @@ interface DesktopJob {
   status: 'queued' | 'submitting' | 'submitted' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' | 'unknown';
   createdAt: number; updatedAt: number; baselineTurnId?: string; turnId?: string;
   progress?: string; result?: string; error?: string; notify: boolean; delivered?: boolean; deliveryError?: string;
+  remainingText?: string;
 }
 const terminal = (job: DesktopJob) => ['completed', 'failed', 'cancelled', 'unknown'].includes(job.status);
 const sourceKey = (target: ReplyTarget) => `${target.scope}:${target.targetId}`;
-const oversizedHistory = (error: unknown) => error instanceof Error && error.message.startsWith('Thread history exceeds the read size limit.');
 
 export class DesktopTasks {
   private readonly origin: DesktopOrigin;
@@ -40,7 +43,8 @@ export class DesktopTasks {
   private closed = false;
   private monitorError?: string;
   private readonly checkedRollouts = new Map<string, string>();
-  constructor(directory: string, private readonly logger: Logger,
+  private readonly delivering = new Set<string>();
+  constructor(private readonly directory: string, private readonly logger: Logger,
     private readonly notify: (target: ReplyTarget, text: string) => Promise<unknown>, private readonly enabled: () => boolean,
     private readonly canNotify: () => boolean = () => true,
     command: () => string = () => 'codex') {
@@ -77,14 +81,27 @@ export class DesktopTasks {
     this.timer.unref();
   }
   listJobs(target: ReplyTarget) { return this.jobs.filter(job => sourceKey(job.target) === sourceKey(target)).map(job => ({ ...job, target: undefined, ...(this.monitorError && !terminal(job) ? { progress: this.monitorError } : {}) })).slice(-30).reverse(); }
+  private managedThreads(): Set<string> {
+    // Also exclude older QQ contexts after a reset, even when a caller supplies the ID directly.
+    const ids = new Set(new SessionStore(this.directory).entries().flatMap(([, session]) => session.nativeThreadIds || []));
+    // A rollback only switches routing. Previously copied histories must stay private.
+    if (existsSync(this.directory)) for (const name of readdirSync(this.directory)) {
+      if (!name.startsWith('native-migration-') || !name.endsWith('.json')) continue;
+      const journal = JSON.parse(readFileSync(join(this.directory, name), 'utf8'));
+      for (const id of Object.keys(journal.entries)) ids.add(id);
+    }
+    return ids;
+  }
   async list(target: ReplyTarget, query = '', cursor?: string): Promise<unknown> {
     const result = await this.client.call('list_threads', { mode: 'history', source: 'codex', hostId: 'local', limit: 50, ...(cursor ? { cursor } : {}) });
-    const threads = (result.threads || []).filter((thread: any) => thread.id !== this.client.callerThreadId && thread.id !== this.origin.threadId);
+    const managed = this.managedThreads();
+    const threads = (result.threads || []).filter((thread: any) => !managed.has(thread.id) && thread.id !== this.client.callerThreadId && thread.id !== this.origin.threadId);
     const search = query.trim().toLowerCase();
     return { available: true, threads: threads.filter((thread: any) => !search || `${thread.title} ${thread.cwd}`.toLowerCase().includes(search)),
       nextCursor: result.nextCursor || null, jobs: this.listJobs(target) };
   }
   async read(threadId: string, cursor?: string): Promise<any> {
+    if (this.managedThreads().has(threadId)) throw new Error('请选择其他桌面会话，不能通过项目调度访问 QQ 聊天。');
     return this.readPage(threadId, cursor, 8, 2500);
   }
   private async projects(query = ''): Promise<LocalProject[]> {
@@ -172,7 +189,10 @@ export class DesktopTasks {
     if (params.action === 'cancel') {
       if (job.status !== 'queued') throw new Error('任务已经交给桌面会话，请在目标会话中中止；此处只可取消尚未派发的任务。');
       job.status = 'cancelled'; job.result = '已取消等待派发的任务。'; job.notify = false; job.updatedAt = Date.now(); this.save();
-    } else if (params.action === 'retry_delivery') { job.deliveryError = undefined; await this.deliver(job); this.save(); }
+    } else if (params.action === 'retry_delivery') {
+      if (!terminal(job) || !job.notify || job.delivered || !job.deliveryError) throw new Error('该任务没有待重试的回传。');
+      await this.deliver(job);
+    }
     else throw new Error('未知桌面会话操作。');
     return { ...job, target: undefined };
   }
@@ -180,14 +200,7 @@ export class DesktopTasks {
     return this.readPage(threadId, cursor, 4, 16000);
   }
   private async readPage(threadId: string, cursor: string | undefined, turnLimit: number, maxOutputCharsPerItem: number): Promise<any> {
-    try {
-      return await this.client.call('read_thread', { threadId, hostId: 'local', turnLimit, includeOutputs: false, maxOutputCharsPerItem, ...(cursor ? { cursor } : {}) });
-    } catch (error) {
-      if (!oversizedHistory(error)) throw error;
-      if (turnLimit > 1) return this.readPage(threadId, cursor, Math.floor(turnLimit / 2), maxOutputCharsPerItem);
-      if (maxOutputCharsPerItem > 512) return this.readPage(threadId, cursor, 1, 512);
-      throw error;
-    }
+    return readDesktopPage(this.client, threadId, { cursor, turnLimit, maxOutputCharsPerItem });
   }
 
   private async recoverCompletion(job: DesktopJob): Promise<boolean> {
@@ -231,18 +244,20 @@ export class DesktopTasks {
   private async locate(job: DesktopJob, history: any): Promise<any> {
     const marker = `QQ Bot 任务 #${job.id}`;
     const cursors = new Set<string>();
+    let cursor: string | undefined;
     for (;;) {
       const turns = history.turns || [];
       const baseline = turns.findIndex((turn: any) => turn.id === job.baselineTurnId);
-      const candidates = baseline < 0 ? turns : turns.slice(0, baseline);
-      const turn = candidates.find((turn: any) => job.turnId ? turn.id === job.turnId : turn.items?.some((item: any) =>
-        item.type === 'userMessage' && item.content?.some((part: any) => typeof part.text === 'string' && part.text.includes(marker)) ||
-        item.type === 'agentMessage' && typeof item.text === 'string' && item.text.split(/\r?\n/).some((line: string) => line.trim() === marker)));
-      if (turn) { job.turnId = turn.id; return turn; }
+      const turn = await matchDesktopTurn(this.client, job.threadId, history, { marker, cursor, turnLimit: 4, task: true,
+        baseline: job.baselineTurnId, turnId: job.turnId, source: this.origin.threadId });
+      if (turn) {
+        job.turnId = turn.id;
+        return turn.status === 'inProgress' ? turn : completeDesktopTurn(this.client, job.threadId, turn);
+      }
       // Other desktop users can add turns between the snapshot and dispatch.
       // Only the task marker (or an already verified turn ID) establishes ownership.
       if (baseline >= 0) return;
-      const cursor = history.page?.nextCursor;
+      cursor = history.page?.nextCursor;
       if (!cursor || cursors.has(cursor)) return;
       cursors.add(cursor); history = await this.taskHistory(job.threadId, cursor);
     }
@@ -286,7 +301,7 @@ export class DesktopTasks {
             if (latest?.status === 'inProgress' || jobs.some(other => other !== job && other.threadId === job.threadId && ['submitting', 'submitted', 'running', 'waiting'].includes(other.status))) { job.progress = '目标会话正在工作，等待空闲后派发。'; continue; }
             const caller = await this.origin.caller(this.client);
             if (job.status !== 'queued' || this.closed || !this.enabled()) continue;
-            if (job.threadId === caller.threadId || job.threadId === this.client.callerThreadId) {
+            if (job.threadId === caller.threadId || job.threadId === this.client.callerThreadId || this.managedThreads().has(job.threadId)) {
               job.status = 'cancelled'; job.error = '不能向控制会话派发任务。'; this.save(); continue;
             }
             job.baselineTurnId = latest?.id; job.status = 'submitting'; job.progress = '正在派发到桌面会话…'; this.save();
@@ -323,10 +338,15 @@ export class DesktopTasks {
     } finally { this.polling = false; }
   }
   private async deliver(job: DesktopJob): Promise<void> {
+    if (this.delivering.has(job.id)) return;
+    this.delivering.add(job.id);
     try {
-      await this.notify(job.target, `Codex 会话「${job.title}」${job.status === 'completed' ? '已完成' : job.status === 'cancelled' ? '已中止' : '状态提醒'}\n\n${job.result || job.error || job.progress || ''}`);
-      job.delivered = true; job.deliveryError = undefined;
-    } catch (error) { job.deliveryError = error instanceof Error ? error.message : String(error); }
+      await this.notify(job.target, job.remainingText ?? `Codex 会话「${job.title}」${job.status === 'completed' ? '已完成' : job.status === 'cancelled' ? '已中止' : '状态提醒'}\n\n${job.result || job.error || job.progress || ''}`);
+      job.delivered = true; job.deliveryError = undefined; job.remainingText = undefined;
+    } catch (error) {
+      if (error instanceof QQDeliveryError && error.remainingText) job.remainingText = error.remainingText;
+      job.deliveryError = error instanceof Error ? error.message : String(error);
+    } finally { this.delivering.delete(job.id); }
     this.save();
   }
   close(): void { this.closed = true; if (this.timer) clearTimeout(this.timer); this.client.close(); }

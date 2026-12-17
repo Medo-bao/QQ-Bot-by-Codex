@@ -2,17 +2,37 @@
 
 Use local Codex from QQ private chats, QQ groups and a desktop plugin interface to handle conversations, run tasks and deliver files.
 
-**Current version 0.1.1** · [中文](README.md) · [Changelog](CHANGELOG_EN.md) · [Published releases](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases)
+**Current version 0.1.2** · [中文](README.md) · [Changelog](CHANGELOG_EN.md) · [Published releases](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases)
 
 QQ Bot connects Tencent's QQ Bot SDK to a local Codex App Server and reuses your Codex login, model providers and tools. DSH is not required. Adapted from [tencent-connect/dsh-qqbot](https://github.com/tencent-connect/dsh-qqbot), under the MIT license.
 
 Desktop/browser routing is saved in the local data directory and restored after the QQ daemon restarts. Opening the plugin or checking status from a Codex conversation refreshes its parent context. Native browser identity and site permissions still apply; reopen the plugin if the desktop app exits or changes accounts.
 
+## Independent chats and desktop tasks
+
+QQ private and group chats run in a separate Codex home. Continue them in the plugin and choose the role, model and permissions there. Explicit project tasks can target a desktop conversation or create a thread in an existing project.
+
+Group history is incremental. Quote an earlier image or refer to it to load it on demand. Use /bot-status to inspect usage and /bot-retry to retry your unsent text in the original chat.
+
+### Local permissions
+
+Under **Settings → Access**, choose which admitted chats can use their configured local permissions. Other admitted chats keep conversation, input image understanding and status queries.
+
+- **Primary user only** (default) grants access only to the primary private chat. An empty owner ID leaves every chat restricted.
+- **Custom list** adds selected private chats and groups. Select existing chats or enter complete OpenIDs, one per line. A group grant covers every admitted sender in that group. Private grants never extend to groups.
+- **Open to all** applies the configured session permissions to every admitted chat. Message admission, slash command rules and sandbox settings still apply.
+
+Mode changes retain the custom list. Wait for affected running or queued tasks to finish before saving. Rebinding a bot clears the primary user and grants and restores primary-only mode.
+
+### Switching versions
+
+Upgrading from 0.1.1 keeps your chats and settings. If you used experimental desktop history storage, save any new exchanges and pending replies, then restore the independent chat mappings in that build before upgrading.
+
 ## Features
 
 In **Settings → Voice and timbre**, select Alibaba Cloud CosyVoice, MiniMax Speech, Xiaomi MiMo, or OpenAI GPT-Live. Enter that provider’s API key and save. Each provider retains its own credentials, model and voice. Environment variables `DASHSCOPE_API_KEY`, `MINIMAX_API_KEY`, `MIMO_API_KEY` and `OPENAI_API_KEY` also work. Use the matching region for Alibaba Cloud and MiniMax.
 
-Choose **GPT-SoVITS · 本地** to use the installed voice pack and local engine shared with DSH. The default installation is `E:\DSH\gpt-sovits`. Set `QQBOT_SOVITS_ROOT` in the local environment for another installation. GPT-SoVITS starts on demand and needs no API key.
+To use **GPT-SoVITS · 本地**, set `QQBOT_SOVITS_ROOT` to your GPT-SoVITS installation directory and restart the plugin service. It uses the voice pack and engine installed with DSH and loads the model on demand. No API key is required.
 
 Local speech settings include temperature, Top-k, Top-p, speed, segment length and idle unload. Set the idle time to 0 to keep an engine started by QQ Bot resident. Enable automatic reading to add one voice message after each successful QQ text reply. A turn that already delivered audio skips automatic reading.
 
@@ -51,6 +71,8 @@ QQ role prompts are isolated from desktop personalization instructions. A shared
 
 ### Build from source
 
+GitHub releases contain source code. To build a portable ZIP, follow the distribution steps below.
+
 ```powershell
 git clone https://github.com/Medo-bao/QQ-Bot-by-Codex.git
 cd QQ-Bot-by-Codex
@@ -60,9 +82,9 @@ npm.cmd ci --ignore-scripts
 
 The script builds `release/codex-qqbot`, registers the local `qqbot-local` marketplace and installs `codex-qqbot`. Source releases omit build products, so complete the build before installing.
 
-The Windows local package uses the Node.js executable that packaged it to avoid startup failures on long PATHs. Run the installer again after moving to another machine or removing that Node.js version. The source `.mcp.json` stays portable.
+For distribution, run `npm.cmd run package:portable` to create the ZIP under `release`. Extract the full archive including `.agents` to a permanent directory. Run `.\scripts\install.ps1` in that directory without installing npm dependencies. The installer pins the target computer's Node executable in the installed copy. Do not copy credentials, session mappings or owner settings.
 
-The installer looks for `codex.exe` first, then `codex.cmd`. You can specify a Codex executable that supports plugin commands.
+The installer checks `CODEX_APP_RUNTIME_CLI_PATH`, then `codex.exe` and `codex.cmd`. You can specify a Codex executable that supports plugin commands.
 
 ```powershell
 .\scripts\install.ps1 -CodexCommand "C:\Tools\Codex\codex.exe"
@@ -102,6 +124,7 @@ In Runtime settings, messages queue by default. In steer mode, follow-up message
 
 The chat shows the task phase, elapsed time, completed steps and waiting count. Two Runtime settings are enabled by default and can be switched off independently.
 
+- **Turn duration** appears above each reply when Codex records it. Expand the row to see any steps. Timing excludes queueing and QQ delivery after the turn ends. Use `/bot-status` while idle to check the previous turn.
 - **QQ task feedback** reports queue position and sends at most one reminder after 60 seconds of execution without a reply. It skips reminders while awaiting input, after sending images, or when the passive reply quota is low. Use /bot-status to check progress.
 - **Merge queued text** combines up to four consecutive plain text messages (2,000 characters total) from the same sender within three seconds while waiting in queue mode. An idle chat starts immediately. Commands, attachments, quotes and local entries stay separate. Gateway redeliveries with the same message ID are ignored while processing and for five minutes after completion.
 
@@ -156,7 +179,8 @@ Use `action="status"` only for login questions. It distinguishes signed in, sign
 | `/preset`, `/preset <id>`, `/preset reset` | Inspect, select or restore a preset |
 | `/effort`, `/effort high` | Inspect or change reasoning effort |
 | `/stop` | Interrupt the current task and cancel queued tasks |
-| `/bot-status` | Conversation, task progress, queue and OpenID information |
+| `/bot-status` | Conversation, task progress, last turn duration, queue and OpenID information |
+| `/bot-retry` | Retry the last undelivered text in the original chat as the original sender. Skips confirmed chunks and never reruns the task. |
 | `/bot-me` | Your sender OpenID, plus the group OpenID in group chats |
 | `/bot-ping`, `/bot-version`, `/bot-help` | Connectivity, version and help |
 | `/answer <request-id> <answer>` | Respond to a pending question or approval |

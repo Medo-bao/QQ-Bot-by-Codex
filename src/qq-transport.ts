@@ -1,4 +1,5 @@
 import { ApiError, MediaFileType, QQBot, contentSanitizer, errorHandler, mentionGate, messageFilter, rateLimiter, typingIndicator } from '@tencent-connect/qqbot-nodejs';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { InlineKeyboard, InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import { COMPLETE_UPLOAD_RETRY_POLICY, UPLOAD_RETRY_POLICY } from '@tencent-connect/qqbot-nodejs/protocol';
 import { cacheEventId, cacheMsgId, getCachedReplyIds } from './transport/msgid-cache.ts';
@@ -17,6 +18,7 @@ export interface IncomingMessage {
   senderId: string;
   senderName?: string;
   text: string;
+  botMention?: string;
   envelope?: string;
   shouldAnswer: boolean;
   attachments: RawAttachment[];
@@ -106,6 +108,18 @@ export class QQTransport implements ChatTransport {
         const self = (id?: string) => Boolean(id && (id === config.appId || id === this.botUserId));
         const mentionsSelf = ids.some(self) || mentions.some(mention => mention.scope !== 'all' &&
           (mention.is_you === true || self(mention.id) || self(mention.user_openid) || self(mention.member_openid)));
+        // The SDK strips appId tags. QQ may instead send a group-specific ID.
+        // Quoted messages may carry a lone mention with incomplete metadata.
+        // Preserve other members and @all. Compare IDs, since the SDK trims
+        // whitespace between this middleware and the message callback.
+        const id = /^\s*<@!?([^>]+)>/.exec(message.content)?.[1];
+        if (id && id !== 'all') {
+          const matches = (entry: typeof mentions[number]) => [entry.id, entry.user_openid, entry.member_openid].includes(id);
+          const single = ids.length === 1 && mentions.length <= 1 && message.rawEventType === 'GROUP_AT_MESSAGE_CREATE' &&
+            mentions.every(entry => entry.scope !== 'all' && entry.is_you !== false &&
+              (matches(entry) || !(entry.id || entry.user_openid || entry.member_openid)));
+          if (self(id) || single || mentions.some(entry => entry.is_you && matches(entry))) context.state.qqbotMention = id;
+        }
         if (ids.includes('all') || mentions.some(mention => mention.scope === 'all')) {
           const decision = context.state.mention as { shouldAnswer?: boolean } | undefined;
           if (decision) decision.shouldAnswer = mentionsSelf || config.replyToEveryone;
@@ -179,8 +193,11 @@ export class QQTransport implements ChatTransport {
       const sentAt = Date.parse(message.timestamp);
       cacheMsgId(target.scope, target.targetId, target.msgId, Number.isFinite(sentAt) ? Math.min(sentAt, Date.now()) : Date.now(), message.senderId);
       const mention = context.state.mention as { shouldAnswer?: boolean } | undefined;
+      const prefix = /^\s*<@!?([^>]+)>\s*/.exec(message.content);
+      const botMention = prefix && prefix[1] === context.state.qqbotMention ? prefix[0] : undefined;
       try {
         await onMessage({ target, senderId: message.senderId, senderName: message.senderName, text: message.content,
+          botMention,
           shouldAnswer: mention?.shouldAnswer !== false,
           attachments: (message.attachments || []) as RawAttachment[],
           receivedAt: context.receivedAt,
@@ -239,8 +256,28 @@ export class QQTransport implements ChatTransport {
     await sendResolvedMarkdown(this.bot, target, text);
   }
 
+  private async sendReply<T>(target: ReplyTarget, allowEvent: boolean, send: (resolved: ReplyTarget) => Promise<T>): Promise<T> {
+    const limiter = this.limiters[target.scope];
+    const resolved = resolveReplyTarget(target, limiter, allowEvent);
+    try { return await send(resolved); }
+    catch (error) {
+      // Retry a definite API rejection once. A timeout may have delivered the
+      // original message already and must not cause an automatic duplicate.
+      if (this.stopping || !(error instanceof ApiError)) throw error;
+      const reason = error.bizMessage || error.message;
+      if (resolved.msgId && error.httpStatus === 400 && /(?:msg_?id|消息\s*id)\s*(?:已(?:经)?)?过期/i.test(reason)) {
+        limiter.expire(resolved.msgId);
+        return send(resolveReplyTarget(target, limiter, allowEvent));
+      }
+      if (![200, 400].includes(error.httpStatus) || !/系统繁忙[，,]\s*请稍后重试/.test(reason)) throw error;
+      await delay(750);
+      if (this.stopping) throw error;
+      return send(resolved);
+    }
+  }
+
   sendMarkdown(target: ReplyTarget, text: string, opts?: { keyboard?: InlineKeyboard }): Promise<unknown> {
-    return sendResolvedMarkdown(this.bot, resolveReplyTarget(target, this.limiters[target.scope], true), text, opts);
+    return this.sendReply(target, true, resolved => sendResolvedMarkdown(this.bot, resolved, text, opts));
   }
 
   async groupMembers(groupId: string, cursor?: string): Promise<Omit<GroupMemberPage, 'source'>> {
@@ -273,17 +310,10 @@ export class QQTransport implements ChatTransport {
       throw error;
     });
     return uploaded.then(async upload => {
-      const limiter = this.limiters[target.scope];
-      const resolved = resolveReplyTarget(target, limiter, false);
       const creds = this.bot.getCredentials();
-      const send = (msgId?: string) => this.bot.mediaApi.sendMediaMessage(target.scope, target.targetId, upload.file_info, creds, { msgId });
-      try { return { upload, message: await send(resolved.msgId) }; }
-      catch (error) {
-        if (!resolved.msgId || !(error instanceof ApiError) || error.httpStatus !== 400 ||
-          !/(?:msg_?id|消息\s*id)\s*(?:已(?:经)?)?过期/i.test(error.bizMessage || error.message)) throw error;
-        limiter.expire(resolved.msgId);
-        return { upload, message: await send(resolveReplyTarget(target, limiter, false).msgId) };
-      }
+      const message = await this.sendReply(target, false, ({ msgId }) =>
+        this.bot.mediaApi.sendMediaMessage(target.scope, target.targetId, upload.file_info, creds, { msgId }));
+      return { upload, message };
     });
   }
 

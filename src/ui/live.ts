@@ -225,7 +225,9 @@ export function bindLiveUi(api: Api, state: () => any, downloadWithHost?: Downlo
       $('liveLocalVoice').textContent = config.sovits?.voice || '未找到可用音色包';
       $('liveLocalDirectory').textContent = config.sovits?.directory || '';
       $('liveLocalHint').textContent = config.sovits?.available
-        ? '本机按需启动，首次合成需要加载模型。' : '检查此目录中的 GPT-SoVITS 安装，或在本机设置 QQBOT_SOVITS_ROOT。';
+        ? '本机按需启动，首次合成需要加载模型。'
+        : config.sovits?.directory ? '请检查此目录中的 GPT-SoVITS 安装、Python 环境和音色包。'
+        : '请将环境变量 QQBOT_SOVITS_ROOT 设为 GPT-SoVITS 安装目录，然后重启插件后台。';
       for (const key of parameterKeys) {
         slider(key).value = String(config.sovits?.[key] ?? sovitsParameters[key].value);
         showSliderValue(key);

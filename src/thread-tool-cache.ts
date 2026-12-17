@@ -45,7 +45,7 @@ async function readCatalog(rollout: RolloutFile, threadId: string) {
 }
 
 /** Cold resume prefers the latest owned catalog update or compaction snapshot. */
-export async function refreshThreadTools(client: Pick<CodexClient, 'call'>, home: string, threadId: string, tools: readonly ThreadToolSpec[], options: { created?: boolean } = {}): Promise<boolean> {
+export async function refreshThreadTools(client: Pick<CodexClient, 'call'>, home: string, threadId: string, tools: readonly ThreadToolSpec[], options: { created?: boolean; restricted?: boolean } = {}): Promise<boolean> {
   const result = await client.call('thread/read', { threadId, includeTurns: false });
   let history: { rollout: RolloutFile; catalog: Awaited<ReturnType<typeof readCatalog>> } | undefined;
   if (options.created) {
@@ -77,9 +77,12 @@ export async function refreshThreadTools(client: Pick<CodexClient, 'call'>, home
     const rows = database?.prepare('SELECT position, name, description, input_schema FROM thread_dynamic_tools WHERE thread_id = ?').all(threadId) || [];
     const indexed = new Map(rows.map(row => [String(row.name), { name: row.name, description: row.description, inputSchema: JSON.parse(String(row.input_schema)) }]));
     const stored = history?.catalog.tools || tools;
-    const update = history && tools.some(tool => !sameSpec(stored.find(item => item.name === tool.name), tool)) ? history : undefined;
+    const revoked = (name: string) => options.restricted && name.startsWith('qqbot_') && !tools.some(tool => tool.name === name);
+    const update = history && (stored.some(item => revoked(item.name)) ||
+      tools.some(tool => !sameSpec(stored.find(item => item.name === tool.name), tool))) ? history : undefined;
+    const indexRemovals = [...indexed.keys()].filter(revoked);
     const indexChanges = tools.filter(tool => !sameSpec(indexed.get(tool.name), tool));
-    if (!update && (!database || !indexChanges.length)) return false;
+    if (!update && (!database || (!indexChanges.length && !indexRemovals.length))) return false;
     if (update) {
       const loaded = await client.call('thread/loaded/list');
       if (loaded.data?.includes(threadId)) throw new Error('当前会话仍加载着旧工具定义，请重启 QQ Bot 后台后重试；会话上下文会保留。');
@@ -89,7 +92,7 @@ export async function refreshThreadTools(client: Pick<CodexClient, 'call'>, home
     let replaced = false, transaction = false, retainBackup = false;
     try {
       if (update && temporary && backup) {
-        const updatedTools = stored.map(item => tools.find(tool => tool.name === item.name) || item);
+        const updatedTools = stored.filter(item => !revoked(item.name)).map(item => tools.find(tool => tool.name === item.name) || item);
         updatedTools.push(...tools.filter(tool => !stored.some(item => item.name === tool.name)));
         const ordinal = JSON.parse(update.catalog.lastLine).ordinal;
         const event = { timestamp: new Date().toISOString(), ...(typeof ordinal === 'number' ? { ordinal: ordinal + 1 } : {}),
@@ -111,6 +114,8 @@ export async function refreshThreadTools(client: Pick<CodexClient, 'call'>, home
       }
       if (database) { database.exec('BEGIN IMMEDIATE'); transaction = true; }
       if (database) {
+        for (const name of indexRemovals)
+          database.prepare('DELETE FROM thread_dynamic_tools WHERE thread_id = ? AND name = ?').run(threadId, name);
         let nextPosition = Math.max(-1, ...rows.map(row => Number(row.position))) + 1;
         for (const tool of indexChanges) {
           if (indexed.has(tool.name)) database.prepare('UPDATE thread_dynamic_tools SET description = ?, input_schema = ? WHERE thread_id = ? AND name = ?')

@@ -59,6 +59,15 @@ function downloadFailure(url: URL, error: unknown): Error {
   return new Error(`下载失败（${url.hostname}）：${details || String(error)}`, { cause: error });
 }
 
+async function failedTransfer(path: string, url: URL, error: unknown): Promise<never> {
+  await rm(path, { force: true });
+  // A broken response body can surface either a native socket reset or an
+  // Undici error. Keep the real cause, and never replay a partially read body.
+  if (downloadCauses(error).some(({ code }) => code && (code.startsWith('UND_ERR_') || transientDownloadCodes.has(code))))
+    throw downloadFailure(url, error);
+  throw error;
+}
+
 async function downloadResponse(url: URL): Promise<Response> {
   // GET is safe to retry before any response/file exists. Both attempts share
   // the original deadline, rather than extending an already slow QQ task.
@@ -103,7 +112,7 @@ export async function downloadFile(address: string, directory: string, maxMB: nu
     await pipeline(Readable.fromWeb(response.body as any), limiter, createWriteStream(path, { mode: 0o600 }));
     if (isImageContentType(response.headers.get('content-type') || '') || fileSendKind(path) === 'image') path = await correctImageExtension(path);
   }
-  catch (error) { await rm(path, { force: true }); throw downloadCauses(error).some(cause => cause.code?.startsWith('UND_ERR_')) ? downloadFailure(url, error) : error; }
+  catch (error) { return failedTransfer(path, url, error); }
   return path;
 }
 
@@ -137,7 +146,7 @@ export class MediaStore {
         await pipeline(Readable.fromWeb(response.body as any), limiter, createWriteStream(path, { mode: 0o600 }));
         if (isImageContentType(attachment.content_type)) path = await correctImageExtension(path);
       }
-      catch (error) { await rm(path, { force: true }); throw downloadCauses(error).some(cause => cause.code?.startsWith('UND_ERR_')) ? downloadFailure(url, error) : error; }
+      catch (error) { return failedTransfer(path, url, error); }
       onDownload?.(path, attachment);
       if (isImageContentType(attachment.content_type) && this.config.vision.enabled && !this.config.vision.model && !this.config.vision.provider) inputs.push({ type: 'localImage', path });
       inputs.push({ type: 'text', text: `QQ 附件：${name} (${attachment.content_type || 'file'})\n本地路径：${path}` });

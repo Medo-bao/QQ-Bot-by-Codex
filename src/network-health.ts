@@ -2,6 +2,10 @@ import type { Logger } from './types.ts';
 
 export const connectFailureCodes = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'ENETUNREACH', 'EHOSTUNREACH']);
 
+export function failedBeforeConnect(codes: string[]): boolean {
+  return codes.length > 0 && codes.every(code => connectFailureCodes.has(code));
+}
+
 export function transportCodes(error: unknown): string[] {
   const cause = error instanceof Error && !('code' in error) ? error.cause ?? error : error;
   const failures: unknown[] = cause instanceof AggregateError && cause.errors.length ? [...cause.errors] : [cause];
@@ -27,6 +31,18 @@ function diagnosis(code: string): string {
   if (code.startsWith('HTTP 5')) return '上游服务暂时异常';
   if (code.startsWith('HTTP ')) return '上游未接受请求';
   return '连接异常，请检查网络或代理';
+}
+
+// The private relay's URL contains a per-process identifier. Never send it to QQ,
+// including when displaying failures recorded by older versions of the relay.
+export function modelFailureMessage(message: string): string {
+  const match = /\bModel connection failed(?: \(([A-Z0-9_]+)\))?/i.exec(message);
+  if (match) {
+    const code = match[1];
+    const detail = code && connectFailureCodes.has(code) ? diagnosis(code) : '连接失败，请检查网络或代理';
+    return '模型服务' + detail + '。恢复后请重新发送消息。';
+  }
+  return message.replace(/,?\s*url:\s*https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?=[:/])\S+/gi, '').trim();
 }
 
 interface Incident {
@@ -60,8 +76,9 @@ export class ModelNetworkHealth {
   // Codex has its own retry policy. Give a transient outage only one additional connection attempt.
   allowRetry(path: string, codes: string[], buffered: boolean): boolean {
     if (path !== '/models' && !buffered) return false;
-    if (!codes.length || !codes.every(code => connectFailureCodes.has(code) ||
-        (path === '/models' && ['ECONNRESET', 'UND_ERR_SOCKET'].includes(code)))) return false;
+    const retryCatalog = path === '/models' && codes.length > 0 && codes.every(code =>
+      connectFailureCodes.has(code) || code === 'ECONNRESET' || code === 'UND_ERR_SOCKET');
+    if (!failedBeforeConnect(codes) && !retryCatalog) return false;
     const now = Date.now();
     if (now - (this.lastRetry.get(path) ?? -Infinity) < 30_000) return false;
     this.lastRetry.set(path, now);

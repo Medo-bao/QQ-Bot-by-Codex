@@ -1,7 +1,11 @@
+import { field, get, set, labels, type Field } from './settings-fields.ts';
+import { bindSessionSettings } from './session-settings.ts';
 import { qqCommands } from '../qq-commands.ts';
 import { mountChatPanel, sizeComposer, updateChatTools, updateSend } from './chat-panel.ts';
 import { icon, type Icon } from './icons.ts';
 import { renderTaskProgress } from './task-progress.ts';
+import { roleTitle } from './access-policy.ts';
+import { renderPermissionPolicy } from './access-policy.ts';
 import { renderConnection } from './connection.ts';
 import { App } from '@modelcontextprotocol/ext-apps';
 import { pluginVersion } from '../version.ts';
@@ -50,12 +54,16 @@ const directMessageDrafts = new Map<string, string>();
 type DirectFile = { file: File; sendAs: FileSendMode; preview?: string; path?: string; status?: string };
 const directFileDrafts = new Map<string, DirectFile[]>();
 let directSending = false;
-const dirtySessions = new Set<string>();
-const sessionEditors = new Map<string, HTMLElement>();
 const contextRequests = new Map<string, any>();
-type Field = { path: string; label: string; kind?: 'boolean' | 'number' | 'textarea' | 'lines' | 'select' | 'json'; options?: string[]; help?: string; wide?: boolean; list?: string; min?: number; max?: number };
 const fields: Record<string, Field[]> = {
   connectionFields: [{ path: 'cwd', label: '工作目录', wide: true, help: 'Codex 执行任务与保存交付文件的位置。' }],
+  permissionOwner: [
+    { path: 'access.ownerId', label: '主用户 · 私聊 OpenID', wide: true, help: '填写完整标识，或私聊机器人后在「最近消息来源」中选择「设为主用户」。' },
+  ],
+  permissionLists: [
+    { path: 'access.permissionUsers', label: '授权私聊 OpenID', kind: 'lines', help: '每行一个完整用户标识。主用户已自动包含。' },
+    { path: 'access.permissionGroups', label: '授权群聊 OpenID', kind: 'lines', help: '每行一个完整群标识。请勿填写群成员标识。' },
+  ],
   accessFields: [
     { path: 'access.c2cMode', label: '私聊访问', kind: 'select', options: ['allowlist', 'open', 'disabled'] },
     { path: 'access.groupMode', label: '群聊访问', kind: 'select', options: ['disabled', 'allowlist', 'open'] },
@@ -71,17 +79,23 @@ const fields: Record<string, Field[]> = {
     { path: 'effort', label: '推理强度', kind: 'select', options: ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
     { path: 'preset', label: '默认预设', help: '填入下方的预设 ID，留空使用普通会话。' },
   ],
-  promptFields: [
+  mentionFields: [
     { path: 'requireMention', label: '群聊仅回复 @机器人的消息', kind: 'boolean', wide: true, help: '开启后普通群消息不触发回复；@全体成员按下方开关处理。' },
-    { path: 'replyToEveryone', label: '@全体成员时回复', kind: 'boolean', wide: true, help: '默认关闭。开启后 @全体成员可触发回复；关闭时不回复仅 @全体成员的消息，同时 @机器人仍会回复。' },
+    { path: 'replyToEveryone', label: '@全体成员时回复', kind: 'boolean', wide: true, help: '关闭后，仅 @全体成员不会触发回复。同时 @机器人仍会回复。' },
+  ],
+  replyFields: [
     { path: 'streaming', label: '私聊流式回复', kind: 'boolean', wide: true },
     { path: 'sendInterimReplies', label: '即时发送 AI 中途回复', kind: 'boolean', wide: true,
-      help: '私聊和群聊中，AI 写完一段回复就发送，任务完成后再发最终答案。无需开启工具结果或长任务提醒。' },
+      help: '每写完一段就发送到私聊或群聊，任务结束后再发送最终答案。' },
     { path: 'showToolResults', label: '显示工具执行结果', kind: 'boolean', wide: true, help: '将命令和工具的执行结果发到 QQ。' },
-    { path: 'directPrompt', label: '私聊额外提示词', kind: 'textarea', wide: true },
-    { path: 'groupPrompt', label: '群聊额外提示词', kind: 'textarea', wide: true },
+  ],
+  promptFields: [
+    { path: 'directPrompt', label: '私聊提示词', kind: 'textarea', wide: true },
+    { path: 'groupPrompt', label: '群聊提示词', kind: 'textarea', wide: true },
+  ],
+  historyFields: [
     { path: 'textChunkLimit', label: '单条消息字符上限', kind: 'number' },
-    { path: 'historyLimit', label: '每轮补充的群聊历史条数', kind: 'number', help: '按群持久保存，补入完整消息和机器人回复；0 表示不额外补入。回复是否触发由上方群聊开关决定。' },
+    { path: 'historyLimit', label: '每轮补充的群聊记录上限', kind: 'number', help: '优先补充未同步的内容。填 0 关闭自动补充，仍可引用原消息。' },
   ],
   imageModeFields: [
     { path: 'imageGeneration.mode', label: '默认生图方式', kind: 'select', options: ['codex', 'api'] },
@@ -99,6 +113,8 @@ const fields: Record<string, Field[]> = {
     { path: 'media.enabled', label: '接收图片与附件', kind: 'boolean', wide: true },
     { path: 'media.maxMB', label: '附件下载上限（MB）', kind: 'number' },
     { path: 'media.ttlHours', label: '附件保留时间（小时）', kind: 'number', help: '0 为永久保留。' },
+  ],
+  visionFields: [
     { path: 'vision.enabled', label: '启用图片理解', kind: 'boolean', wide: true },
     { path: 'vision.provider', label: '视觉模型提供商', list: 'providers', help: '留空继承对话模型。' },
     { path: 'vision.model', label: '视觉模型名称', list: 'models' },
@@ -106,6 +122,8 @@ const fields: Record<string, Field[]> = {
     { path: 'vision.maxBytes', label: '视觉输入大小上限（字节）', kind: 'number' },
     { path: 'vision.maxOutputChars', label: '图片分析回复字符上限', kind: 'number' },
     { path: 'vision.timeoutMs', label: '图片分析超时（毫秒）', kind: 'number' },
+  ],
+  deliveryFields: [
     { path: 'sendFile.sendPresentedFiles', label: '自动发送回复中的交付文件', kind: 'boolean', wide: true,
       help: '选择「跟随文件发送设置」时，此开关也控制生成图的自动发送。' },
     { path: 'sendFile.restrictPaths', label: '限制文件发送目录', kind: 'boolean', wide: true, help: '开启时隔离其他会话的归档。完全访问会话可将外部文件自动归档到当前会话后发送，受限会话仍遵守目录白名单。' },
@@ -118,19 +136,25 @@ const fields: Record<string, Field[]> = {
     { path: 'approvalsReviewer', label: '审批处理方式', kind: 'select', options: ['user', 'auto_review'] },
     { path: 'networkAccess', label: '允许命令联网', kind: 'boolean', wide: true },
   ],
-  runtimeFields: [
-    { path: 'responsesTransport', label: 'OpenAI 模型连接方式', kind: 'select', options: ['http', 'auto'], help: '默认使用 HTTP 流式，避免 WebSocket 连接反复超时后才开始回复；自定义模型提供商保持原连接方式。' },
-    { path: 'reduceHistoryMedia', label: '精简历史媒体', kind: 'boolean', wide: true,
-      help: '使用 ChatGPT 登录和默认 HTTP 连接时，通过本机转发精简旧图片、音视频，保留本轮附件、工具结果、历史文字和原文件。需要逐张对比旧图时可引用原消息或关闭此项。' },
-    { path: 'autoStart', label: '随 Codex 启动 QQ Bot', kind: 'boolean', wide: true, help: '默认开启：插件加载后自动连接已绑定的机器人。手动停止后，状态刷新不会重新启动连接。' },
+  toolsFields: [
     { path: 'webSearch', label: '网页搜索', kind: 'select', options: ['live', 'cached', 'indexed', 'disabled'] },
-    { path: 'contextWindow', label: '默认上下文长度（Tokens）', kind: 'number', min: 0, help: '0 跟随 Codex 模型配置，例如可设置 128000。保存后下次回复生效；请勿超过模型支持的上限，实际可用容量以返回统计为准。' },
-    { path: 'desktopControl', label: '允许访问 Codex 桌面会话与网页', kind: 'boolean', wide: true, help: '允许完全访问的 QQ 会话在本机项目中新建 Codex 会话、向已有会话派发任务、只读查看内置浏览器网页和检查登录状态。已有会话保留原设置，网页访问保留原生账号和网站权限校验。' },
-    { path: 'sessionIdleTimeout', label: '空闲会话回收（毫秒）', kind: 'number', min: 0, help: '填 0 可关闭闲置回收，默认 30 分钟。' },
+    { path: 'desktopControl', label: '允许访问 Codex 桌面会话与网页', kind: 'boolean', wide: true, help: '完全访问的会话可新建桌面会话、派发任务、只读查看内置浏览器网页和检查登录状态。' },
+  ],
+  runtimeFields: [
+    { path: 'responsesTransport', label: 'OpenAI 模型连接方式', kind: 'select', options: ['http', 'auto'], help: '默认使用 HTTP 流式连接。自定义提供商沿用原连接方式。' },
+    { path: 'reduceHistoryMedia', label: '精简历史媒体', kind: 'boolean', wide: true,
+      help: 'ChatGPT 登录且使用 HTTP 时，按需加载旧图片和音视频。保留本轮附件和原文件。' },
+    { path: 'autoStart', label: '随 Codex 启动 QQ Bot', kind: 'boolean', wide: true, help: '加载插件时连接已绑定的机器人。手动停止后，刷新状态不会自动重连。' },
+    { path: 'contextWindow', label: '默认上下文长度（Tokens）', kind: 'number', min: 0, help: '填 0 使用模型默认值。下一轮生效，实际容量以模型返回为准。' },
+  ],
+  queueFields: [
     { path: 'messageHandling', label: '消息处理方式', kind: 'select', options: ['queue', 'steer'],
       help: '插话会把同一发起人的新消息补充到当前任务。群里其他人的消息按队列处理。' },
     { path: 'mergeQueuedText', label: '合并排队中的连续文字', kind: 'boolean', wide: true, help: '排队模式下，同一人 3 秒内连续发来的纯文字合并处理，最多 4 条。首条任务立即执行，引用、附件和本机消息单独处理。' },
     { path: 'taskFeedback', label: 'QQ 排队与长任务提醒', kind: 'boolean', wide: true, help: '显示排队位置。任务运行满 60 秒仍无回复时提醒一次，可用 /bot-status 查看进度。' },
+  ],
+  limitFields: [
+    { path: 'sessionIdleTimeout', label: '空闲会话回收（毫秒）', kind: 'number', min: 0, help: '填 0 可关闭闲置回收，默认 30 分钟。' },
     { path: 'processingTimeoutMs', label: '单次任务超时（毫秒）', kind: 'number' },
     { path: 'askTimeoutMs', label: '问题与审批等待时间（毫秒）', kind: 'number' },
     { path: 'maxQueue', label: '会话任务上限（含执行中）', kind: 'number' },
@@ -138,22 +162,13 @@ const fields: Record<string, Field[]> = {
   ],
   advancedFields: [{ path: 'codexCommand', label: 'Codex 可执行文件', wide: true }, { path: 'codexArgs', label: 'App Server 附加启动参数', kind: 'lines', wide: true, help: '每行一个参数。' }],
 };
-const labels: Record<string, string> = { '': '跟随默认', http: 'HTTP 流式（稳定优先）', auto: '由 Codex 自动选择', enabled: '允许', live: '实时搜索', cached: '缓存搜索', indexed: '索引搜索', allowlist: '仅白名单', open: '开放', disabled: '关闭', 'on-request': '由 Codex 请求确认', untrusted: '不可信操作需要确认', never: '不请求确认', user: '由我批准', auto_review: 'Codex 自动审核', 'workspace-write': '可写工作目录', 'read-only': '只读', 'danger-full-access': '完全访问' };
-labels.codex = 'Codex 内置';
-labels.api = 'OpenAI 图片 API';
-labels.inherit = '跟随文件发送设置';
-labels.automatic = '自动发图';
-labels.manual = '按需发图';
-labels.queue = '排队';
-labels.steer = '插话';
-const get = (object: any, path: string): any => path.split('.').reduce((value, key) => value?.[key], object);
-const set = (object: any, path: string, value: any) => { const keys = path.split('.'); const final = keys.pop()!; const owner = keys.reduce((value, key) => value[key] ||= {}, object); owner[final] = value; };
 const settingPaths = new Map<string, string[]>();
 for (const [container, specs] of Object.entries(fields)) {
   const module = $(container).closest<HTMLElement>('.tab')!.id.slice(4);
   settingPaths.set(module, [...(settingPaths.get(module) || []), ...specs.map(spec => spec.path)]);
 }
 settingPaths.get('models')!.push('presets');
+settingPaths.get('access')!.push('access.permissionMode');
 const connectionActions = {
   start: ['启动', '连接中…', 'QQ Bot 已连接'],
   stop: ['停止', '正在停止…', 'QQ 连接已停止'],
@@ -258,23 +273,33 @@ function updateHeader(): void {
     bind: phase === 'starting' || phase === 'saving',
     cancelBind: !['starting', 'waiting', 'saving'].includes(phase), unbind: !ready,
   };
+  $('start').hidden = Boolean(state?.running);
+  $('stop').hidden = !state?.running;
+  $('cancelBind').hidden = unavailable.cancelBind!;
+  $('unbind').hidden = !ready;
+  $('bindingOptions').querySelector('summary')!.textContent = ready ? '管理绑定' : '用 AppID 和 AppSecret 手动绑定';
   $<HTMLButtonElement>('issuePairing').disabled = working || exited || !ready;
   for (const [name, [label, pending]] of Object.entries(connectionActions)) {
     const control = $<HTMLButtonElement>(name);
     control.disabled = working || exited || Boolean(unavailable[name]);
-    control.textContent = pendingAction === name ? pending : name === 'bind' && phase === 'waiting' ? '刷新二维码' : label;
+    const idleLabel = name === 'login' && $('codexSymbol').dataset.ready === 'true' ? '重新登录' : label;
+    const bindLabel = phase === 'waiting' ? '刷新二维码' : ready ? '更换绑定' : label;
+    control.textContent = pendingAction === name ? pending : name === 'bind' ? bindLabel : idleLabel;
     control.setAttribute('aria-busy', String(pendingAction === name));
   }
 }
 
 function showDetail(tab?: string): void {
   const wasSessionOpen = document.body.dataset.sessionOpen === 'true';
+  // Success belongs to the previous page. Keep actionable failures visible.
+  if (!exited && $('feedback').dataset.feedback === 'success') showFeedback($('feedback'), '');
   document.querySelectorAll<HTMLElement>('.tab').forEach((section) => { section.hidden = section.id !== `tab-${tab}`; });
   $('emptyDetail').hidden = Boolean(tab);
   $('detailContent').hidden = !tab;
   $('detailFooter').hidden = !tab || tab === 'sessions' || tab === 'live';
   $('sessionTopbar').hidden = tab !== 'sessions';
   $('panelName').hidden = tab === 'sessions';
+  $('detailContent').scrollTop = 0;
   document.body.dataset.detailOpen = String(Boolean(tab));
   document.body.dataset.sessionOpen = String(tab === 'sessions');
   document.querySelector<HTMLElement>('.connection-actions')!.hidden = tab !== 'connection';
@@ -308,13 +333,30 @@ function setView(next: View): void {
   renderCollection(); updateHeader();
 }
 
+function settingMatch(tab: string, query: string) {
+  if (!query) return;
+  const section = $('tab-' + tab);
+  const labels = section.querySelectorAll<HTMLElement>('.field > span:first-child, h3, summary, .setting-row strong, label[for]');
+  return Array.from(labels).find(node => {
+    const hidden = node.closest('[hidden]:not(.tab)');
+    return (!hidden || !section.contains(hidden)) && node.textContent?.trim().toLowerCase().includes(query);
+  });
+}
+
 function selectSetting(tab: string): void {
   selectedSetting = tab;
   $('manageBot').setAttribute('aria-pressed', String(tab === 'connection'));
   if (view !== 'settings') setView('settings');
   else showDetail(tab);
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((button) => button.setAttribute('aria-selected', String(button.dataset.tab === tab)));
-  $('detailContent').scrollTop = 0;
+  const found = settingMatch(tab, activeSearchQuery);
+  if (found) {
+    for (let details = found.closest('details'); details; details = details.parentElement?.closest('details') || null) details.open = true;
+    const target = found.closest<HTMLElement>('.field') || found;
+    target.scrollIntoView({ block: 'center' });
+    target.classList.add('search-hit');
+    window.setTimeout(() => target.classList.remove('search-hit'), 1800);
+  }
   updateHeader();
 }
 
@@ -351,42 +393,15 @@ function renderCollection(): void {
   let count = 0;
   document.querySelectorAll<HTMLButtonElement>('#settingsNavigation [data-tab]').forEach((button) => {
     const text = [...button.children].filter(child => !child.classList.contains('settings-module-state')).map(child => child.textContent).join(' ');
-    button.hidden = !text.toLowerCase().includes(query); if (!button.hidden) count++;
+    button.hidden = view === 'settings' && !text.toLowerCase().includes(query) && !settingMatch(button.dataset.tab!, query);
+    if (!button.hidden) count++;
   });
+  $('noMatchingSettings').hidden = view !== 'settings' || count > 0;
   if (view === 'settings') $('collectionSummary').textContent = query ? `${count} 项匹配设置` : '';
 }
 
 function emptyList(container: HTMLElement, text: string): void {
   const message = document.createElement('p'); message.className = 'list-empty'; message.textContent = text; container.append(message);
-}
-
-function field(spec: Field, object: any, changed: () => void): HTMLElement {
-  const label = document.createElement('label');
-  label.className = `field ${spec.wide ? 'wide' : ''} ${spec.kind === 'boolean' ? 'toggle' : ''}`;
-  const title = document.createElement('span'); title.textContent = spec.label; label.append(title);
-  let input: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
-  if (['textarea', 'lines', 'json'].includes(spec.kind || '')) input = document.createElement('textarea');
-  else if (spec.kind === 'select') {
-    input = document.createElement('select');
-    for (const value of spec.options || []) { const option = document.createElement('option'); option.value = value; option.textContent = labels[value] || value; input.append(option); }
-  } else { input = document.createElement('input'); input.type = spec.kind === 'boolean' ? 'checkbox' : spec.kind === 'number' ? 'number' : 'text'; }
-  input.setAttribute('data-field', spec.path);
-  if (spec.min !== undefined) { input.setAttribute('min', String(spec.min)); input.setAttribute('required', ''); }
-  if (spec.max !== undefined) input.setAttribute('max', String(spec.max));
-  if (spec.list) input.setAttribute('list', spec.list);
-  const value = get(object, spec.path);
-  if (spec.kind === 'boolean') (input as HTMLInputElement).checked = Boolean(value);
-  else input.value = spec.kind === 'lines' ? (value || []).join('\n') : spec.kind === 'json' ? JSON.stringify(value || {}, null, 2) : String(value ?? '');
-  input.addEventListener('input', () => {
-    try {
-      const value = spec.kind === 'boolean' ? (input as HTMLInputElement).checked : spec.kind === 'number' ? Number(input.value)
-        : spec.kind === 'lines' ? input.value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean) : spec.kind === 'json' ? JSON.parse(input.value) : input.value;
-      input.setCustomValidity(''); set(object, spec.path, value); changed();
-    } catch { input.setCustomValidity('请输入合法的 JSON。'); changed(); }
-  });
-  label.append(input);
-  if (spec.help) { const help = document.createElement('small'); help.textContent = spec.help; label.append(help); }
-  return label;
 }
 
 function renderImageMode(): void {
@@ -407,7 +422,9 @@ function renderImageMode(): void {
 
 function renderForm(): void {
   for (const [container, specs] of Object.entries(fields)) $(container).replaceChildren(...specs.map((spec) => field(
-    spec.path === 'imageGeneration.model' ? { ...spec, options: draft.imageGeneration?.models || [] } : spec, draft, markDirty)));
+    spec.path === 'imageGeneration.model' ? { ...spec, options: draft.imageGeneration?.models || [] } : spec, draft,
+    spec.path.startsWith('access.') ? () => { renderAccess(); markDirty(); } : markDirty)));
+  renderAccess();
   if (draft.imageGeneration?.mode === 'api') $<HTMLDetailsElement>('imageApiOptions').open = true;
   renderImageMode();
   globalPermissionPicker = permissionPicker(draft, $('tab-runtime'), markDirty);
@@ -460,7 +477,12 @@ async function action(name: string, payload: any = {}, success?: string): Promis
   } finally { busy = false; pendingAction = ''; updateHeader(); }
 }
 
+function renderAccess() {
+  renderPermissionPolicy(draft.access, state.sessions, state.observedPeers, markDirty);
+}
+
 function renderPeers(): void {
+  renderAccess();
   $('peers').replaceChildren();
   const allowedBy = (mode: string, list: string[], id: string) => mode === 'open' || mode === 'allowlist' && list.includes(id);
   for (const [target, value] of Object.entries(state.observedPeers || {})) {
@@ -479,6 +501,19 @@ function renderPeers(): void {
     }
     allow.onclick = () => { draft.access.c2cAllow = [...new Set([...draft.access.c2cAllow, info.senderId])]; if (draft.access.c2cMode === 'disabled') draft.access.c2cMode = 'allowlist'; renderForm(); markDirty(); renderPeers(); };
     card.append(allow);
+    if (target === 'c2c:' + info.senderId && info.senderId) {
+      const owner = document.createElement('button');
+      owner.disabled = draft.access.ownerId === info.senderId;
+      owner.textContent = owner.disabled ? '主用户' : '设为主用户';
+      owner.onclick = () => {
+        draft.access.ownerId = info.senderId;
+        draft.access.permissionUsers = draft.access.permissionUsers.filter((id: string) => id !== info.senderId);
+        draft.access.c2cAllow = [...new Set([...draft.access.c2cAllow, info.senderId])];
+        if (draft.access.c2cMode === 'disabled') draft.access.c2cMode = 'allowlist';
+        renderForm(); markDirty(); renderPeers();
+      };
+      card.append(owner);
+    }
     if (target.startsWith('group:')) {
       const group = document.createElement('button'); group.textContent = '允许此群';
       if (allowedBy(draft.access.groupMode, draft.access.groupAllow, groupId)) {
@@ -504,7 +539,8 @@ function renderSessions(botMatches?: boolean): number {
     const title = sessionTitle(session);
     if (showAll || `${title} ${sessionIdentity(session)} ${effectiveModel(session)} ${session.activePreset || ''}`.toLowerCase().includes(query)) {
       const status = awaitingReply(session) ? '等待回答' : session.task?.waiting ? '排队 ' + session.task.waiting
-        : session.readingReply ? '语音生成中' : session.busy ? '回复中' : session.queued ? '准备中' : '';
+        : session.readingReply ? '语音生成中' : session.busy ? '回复中' : session.queued ? '准备中'
+        : session.task ? '桌面执行中' : session.role === 'owner' ? '主用户' : session.role === 'trusted' ? '已授权' : '';
       const row = listRow(title, `${sessionIdentity(session)} · ${effectiveModel(session)}`, status, key === selectedSession, session.busy, () => {
         selectedSession = key;
         try { localStorage.setItem(lastSessionKey(), key); } catch { /* Storage can be disabled in the host. */ }
@@ -540,22 +576,14 @@ function renderChat(session: any): void {
     const latest = () => state.sessions.find((item: any) => sessionKey(item) === key) || session;
     mountChatPanel(key, record.draft, {
       rename: () => openRenameSession(latest()),
-      settings: section => {
-        openSessionSettings(latest());
-        if (!section) return;
-        const body = $('sessionSettingsBody');
-        const inherited = body.querySelector<HTMLInputElement>('[data-field="followGlobal"]');
-        const control = section === 'context' ? body.querySelector<HTMLElement>('#compactContext')
-          : inherited?.checked ? inherited : body.querySelector<HTMLElement>('[data-field="' + section + '"]');
-        control?.scrollIntoView({ block: 'center' });
-        control?.focus({ preventScroll: true });
-      },
+      settings: section => openSessionSettings(latest(), section),
       direct: () => openDirectMessage(key),
       projects: () => void openDesktopSessions(key),
       send: () => submitChat(latest()),
       stop: async () => {
         const pending = new Set(record.optimistic.map(item => item.id));
-        const result = await action('session', { scope: session.scope, target_id: session.peerId, action: 'stop' }, '已请求中止');
+        const result = await action('session', { scope: session.scope, target_id: session.peerId, action: 'stop' },
+          latest().route === 'desktop' ? '已停止回传，桌面任务请在 Codex 中停止' : '已请求中止');
         if (result) { record.optimistic = record.optimistic.filter(item => !pending.has(item.id)); renderChatMessages(key); }
       },
       draft: text => {
@@ -572,7 +600,6 @@ function renderChat(session: any): void {
         if (dirtySessions.has(key)) throw new Error('会话设置还有未保存的修改，请先保存或放弃。');
         if (latest().busy || latest().queued) throw new Error('请在当前任务完成后切换模型。');
         await api('session', { scope: session.scope, target_id: session.peerId, action: 'configure', settings: { model, effort } });
-        sessionEditors.delete(key);
         await refresh();
       },
     });
@@ -580,10 +607,14 @@ function renderChat(session: any): void {
   }
   $('chatTitle').textContent = sessionTitle(session); $('chatTitle').title = sessionIdentity(session);
   $('chatScope').textContent = sessionTitle(session).startsWith(sessionScope(session)) ? '' : sessionScope(session);
-  $('chatStorage').textContent = session.storage?.directory ? `存储目录：${session.storage.directory}` : '';
+  $('chatStorage').textContent = session.storage?.directory ? '存储目录 · ' + session.storage.directory : '';
   $('chatStorage').title = session.storage?.directory || '';
   const permissions = session.permissions || state.config;
-  $('chatPermissions').textContent = `${labels[permissions.sandbox] || ''} · ${labels[permissions.approvalPolicy] || ''} · ${permissions.networkAccess ? '允许联网' : '命令不联网'} · ${labels[permissions.webSearch] || '网页搜索'}`;
+  $('chatPermissions').textContent = roleTitle(session.role);
+  $('effectiveScope').textContent = labels[permissions.sandbox] || '跟随默认';
+  $('effectiveApproval').textContent = labels[permissions.approvalPolicy] || '跟随默认';
+  $('effectiveNetwork').textContent = permissions.networkAccess ? '允许联网' : '禁止联网';
+  $('effectiveSearch').textContent = labels[permissions.webSearch] || '跟随默认';
   if (record.taskError !== session.lastError) { record.taskError = session.lastError; renderChatMessages(key); }
   const values = session.settings || session;
   const custom = ['model', 'modelProvider', 'effort', 'preset', 'cwd', 'sandbox', 'approvalPolicy', 'approvalsReviewer', 'networkAccess', 'webSearch', 'imageMode'].some((name) => values[name] && values[name] !== '(Codex default)') || values.prompt != null || values.contextWindow != null;
@@ -594,11 +625,12 @@ function renderChat(session: any): void {
   $('chatDeliveryNote').textContent = !state.connected ? 'QQ 尚未连接，连接成功后可发送消息。'
     : images.imageOnly ? '文字和文件说明会同步到 QQ。纯图片回复的配文留在这里。'
     : '与 QQ 共用会话，AI 回复会同步到 QQ。';
+
   const operation = contextRequests.get(key) || session.contextOperation;
   const progress = operation?.status === 'running' ? operation.kind === 'compact' ? '正在压缩历史' : '正在重置上下文' : undefined;
   const taskStatus = progress || (awaitingReply(session) ? '等待回答' : session.task?.phase ||
     (session.readingReply ? '正在生成回复语音' : session.busy ? '回复中' : session.queued ? '正在准备会话' : ''));
-  $('chatState').textContent = [taskStatus || '已就绪', effectiveModel(session), custom ? '独立设置' : '跟随全局设置'].join(' · ');
+  $('chatState').textContent = [taskStatus || '已就绪', effectiveModel(session), custom ? '会话自定义' : '使用通用设置'].join(' · ');
   updateChatTools(effectiveModel(session), values.effort || state.config.presets?.[values.preset || state.config.preset]?.effort || state.config.effort || '',
     labels[permissions.sandbox] || '默认权限', values.cwd || session.cwd || state.config.cwd || '');
   renderTaskProgress(session.task, taskStatus);
@@ -606,11 +638,10 @@ function renderChat(session: any): void {
   $('chatStop').hidden = !session.busy && !session.queued;
   $<HTMLButtonElement>('openDirectMessage').disabled = !state.connected || directSending;
   updateSend(state.connected, Boolean(record.sending), record.draft);
-  $('chatSendError').textContent = record.error || (!state.connected ? 'QQ 尚未连接，连接恢复后可发送消息。' : '');
-  if ($<HTMLDialogElement>('sessionSettingsDialog').open && $('sessionSettingsDialog').dataset.session === key) {
-    $<HTMLButtonElement>('saveSession').disabled = Boolean(session.busy || session.queued || $('saveSession').dataset.saving) || !dirtySessions.has(key);
-  }
+  $('chatSendError').textContent = record.error || (!state.connected ? 'QQ 尚未连接，连接恢复后可发送消息。' : session.sidebarError || '');
+  refreshSessionSettings(session);
   renderContextOperation(session);
+  $('openDesktopSessions').hidden = session.role === 'group' || session.role === 'guest';
   if (view === 'sessions') void loadConversation(session);
 }
 
@@ -746,7 +777,10 @@ function renderContextUsage(session: any): void {
   $('usageRing').style.strokeDasharray = `${Math.min(100, Math.max(0, percent || 0))} 100`;
   const length = settings.contextWindow > 0 ? `自定义长度 ${Number(settings.contextWindow).toLocaleString('zh-CN')} Tokens` : '长度跟随 Codex 模型配置';
   $('chatContextUsage').title = `依据模型最近一次输入与输出 Token 统计，非累计计费用量。压缩或修改长度后等待下一次回复更新。${length}。实际可用容量以模型返回为准。`;
-  $('contextUsageDetails').textContent = `${text} · ${length} · 自动压缩由 Codex 管理`;
+  $('contextUsageDetails').textContent = text;
+  const bar = $<HTMLProgressElement>('sessionUsageBar');
+  bar.hidden = percent == null;
+  bar.value = Math.min(100, Math.max(0, percent || 0));
 }
 
 function renderContextOperation(session: any): void {
@@ -788,121 +822,10 @@ async function contextAction(session: any, kind: string): Promise<void> {
   }
 }
 
-function openSessionSettings(session: any): void {
-  if (!catalogReady) void catalog();
-  if (!session) return;
-  const key = sessionKey(session); const dialog = $<HTMLDialogElement>('sessionSettingsDialog');
-  dialog.dataset.session = key;
-  $('sessionSettingsPeer').textContent = sessionTitle(session);
-  $('sessionSettingsPeer').title = sessionIdentity(session);
-  dialog.querySelector<HTMLDetailsElement>('.session-settings-summary')!.open = false;
-  dialog.querySelector<HTMLElement>('.dialog-body')!.scrollTop = 0;
-  const cached = sessionEditors.get(key);
-  if (cached) {
-    $('sessionSettingsBody').replaceChildren(cached); dialog.showModal(); renderChat(session); renderContextOperation(session); return;
-  }
-  const value = session.settings || session;
-  const model = value.model === '(Codex default)' ? '' : value.model || '';
-  const overrides = ['modelProvider', 'effort', 'preset', 'cwd', 'sandbox', 'approvalPolicy', 'approvalsReviewer', 'networkAccess', 'webSearch'].some((name) => Boolean(value[name])) || Boolean(model) || value.prompt != null || value.contextWindow != null;
-  const settings = { model, modelProvider: value.modelProvider || '', effort: value.effort || '', preset: value.preset || '', cwd: value.cwd || '',
-    sandbox: value.sandbox || '', approvalPolicy: value.approvalPolicy || '', approvalsReviewer: value.approvalsReviewer || '', networkAccess: value.networkAccess || '', webSearch: value.webSearch || '',
-    followGlobal: !overrides, useCustomPrompt: value.prompt != null, prompt: value.prompt || '', contextWindow: value.contextWindow ?? state.config.contextWindow ?? 0,
-    imageMode: value.imageMode || '' };
-  const editor = document.createElement('div'); editor.className = 'session-settings';
-  const grid = document.createElement('div'); grid.className = 'fields';
-  const note = document.createElement('p'); note.className = 'notice'; note.id = 'sessionSaveStatus'; note.textContent = '修改提示词或预设会开始新上下文，原线程历史保留。';
-  const save = document.createElement('button'); save.id = 'saveSession'; save.className = 'primary'; save.textContent = '保存会话设置'; save.disabled = true;
-  let revision = 0;
-  note.setAttribute('role', 'status');
-  let permissions: ReturnType<typeof permissionPicker> | undefined;
-  const syncDisabled = () => {
-    grid.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | HTMLButtonElement>('[data-field]').forEach((input) => {
-      input.disabled = input.dataset.field !== 'followGlobal' && (settings.followGlobal || (input.dataset.field === 'prompt' && !settings.useCustomPrompt));
-    });
-    grid.dataset.inherited = String(settings.followGlobal);
-    permissions?.refresh(settings.followGlobal);
-  };
-  const changed = () => {
-    revision++; note.classList.remove('form-error');
-    sessionEditors.set(key, editor);
-    dirtySessions.add(key); const current = state.sessions.find((item: any) => sessionKey(item) === key);
-    save.disabled = Boolean(current?.busy || current?.queued || save.dataset.saving); note.textContent = current?.busy || current?.queued ? '修改已暂存，当前任务结束后可保存；关闭窗口不会丢失修改。' : '本会话有尚未保存的设置，关闭窗口后可继续编辑'; discard.disabled = Boolean(save.dataset.saving); syncDisabled();
-  };
-  const specs: Field[] = [
-    { path: 'followGlobal', label: '跟随全局设置', kind: 'boolean', wide: true, help: '关闭后可单独调整模型、工作目录、权限和提示词。' },
-    { path: 'modelProvider', label: '模型提供商', list: 'providers' }, { path: 'model', label: '模型', list: 'models' },
-    { path: 'effort', label: '推理强度', kind: 'select', options: ['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
-    { path: 'preset', label: '预设', kind: 'select', options: ['', ...Object.keys(state.config.presets || {})] },
-    { path: 'cwd', label: '工作目录', wide: true },
-    { path: 'webSearch', label: '网页搜索', kind: 'select', options: ['', 'live', 'cached', 'indexed', 'disabled'] },
-    { path: 'contextWindow', label: '上下文长度（Tokens）', kind: 'number', min: 0, help: '0 使用 Codex 模型配置，例如可设置 64000 或 128000。保存后下次回复生效，不重置聊天；请勿超过模型支持的上限，实际可用容量以返回统计为准。' },
-    { path: 'useCustomPrompt', label: '使用会话专属提示词', kind: 'boolean', wide: true },
-    { path: 'prompt', label: '角色与额外提示词', kind: 'textarea', wide: true, help: '开启后替代全局及预设的提示词；关闭则跟随全局，内容留空表示不附加角色。' },
-  ];
-  grid.append(...specs.map((spec) => field(spec, settings, changed)));
-  const advanced = document.createElement('details'); advanced.className = 'wide session-permission-details';
-  const summary = document.createElement('summary'); summary.textContent = '自定义权限'; advanced.append(summary);
-  const advancedFields = document.createElement('div'); advancedFields.className = 'fields';
-  advancedFields.append(...([
-    { path: 'sandbox', label: '执行范围', kind: 'select', options: ['', 'read-only', 'workspace-write', 'danger-full-access'] },
-    { path: 'approvalPolicy', label: '操作确认', kind: 'select', options: ['', 'on-request', 'untrusted', 'never'] },
-    { path: 'approvalsReviewer', label: '审批处理方式', kind: 'select', options: ['', 'user', 'auto_review'] },
-    { path: 'networkAccess', label: '命令联网', kind: 'select', options: ['', 'enabled', 'disabled'] },
-  ] as Field[]).map(spec => field(spec, settings, changed))); advanced.append(advancedFields);
-  permissions = permissionPicker(settings, grid, changed, true, state.config);
-  const searchField = grid.querySelector('[data-field="webSearch"]')!.closest('.field');
-  grid.insertBefore(permissions.element, searchField); grid.insertBefore(advanced, searchField);
-  for (const input of grid.querySelectorAll<HTMLSelectElement>('select')) input.options[0]!.textContent = '跟随全局';
-  for (const name of ['modelProvider', 'model', 'cwd']) grid.querySelector<HTMLInputElement>(`[data-field="${name}"]`)!.placeholder = state.config[name] || '跟随全局';
-  syncDisabled();
-  const imageModeField = field({ path: 'imageMode', label: '本会话生图方式', kind: 'select', options: ['', 'codex', 'api'],
-    help: `全局默认是${labels[state.config.imageGeneration?.mode] || labels.codex}。API 模型和密钥在「图片与文件」配置。` }, settings, changed);
-  const actions = document.createElement('div'); actions.className = 'dialog-actions';
-  const reset = document.createElement('button'); reset.textContent = '恢复全局设置';
-  reset.onclick = () => {
-    settings.followGlobal = true;
-    (grid.querySelector('[data-field="followGlobal"]') as HTMLInputElement).checked = true;
-    settings.imageMode = imageModeField.querySelector('select')!.value = '';
-    changed();
-  };
-  const buttons = document.createElement('div'); buttons.className = 'row';
-  const discard = document.createElement('button'); discard.id = 'discardSessionSettings'; discard.textContent = '放弃修改'; discard.disabled = true;
-  discard.onclick = () => { dirtySessions.delete(key); sessionEditors.delete(key); dialog.close(); };
-  const cancel = document.createElement('button'); cancel.textContent = '关闭'; cancel.onclick = () => dialog.close();
-  buttons.append(discard, cancel, save); actions.append(reset, buttons);
-  save.onclick = async () => {
-    if (save.dataset.saving) return;
-    const invalid = grid.querySelector<HTMLInputElement>(':invalid'); if (invalid) { invalid.reportValidity(); return; }
-    const values = settings.followGlobal ? { model: '', modelProvider: '', effort: '', preset: '', cwd: '', prompt: null, sandbox: '', approvalPolicy: '', approvalsReviewer: '', networkAccess: '', webSearch: '', contextWindow: null }
-      : { model: settings.model, modelProvider: settings.modelProvider, effort: settings.effort, preset: settings.preset, cwd: settings.cwd, prompt: settings.useCustomPrompt ? settings.prompt : null,
-        sandbox: settings.sandbox, approvalPolicy: settings.approvalPolicy, approvalsReviewer: settings.approvalsReviewer, networkAccess: settings.networkAccess, webSearch: settings.webSearch,
-        contextWindow: settings.contextWindow };
-    const submitted = revision;
-    save.dataset.saving = 'true'; save.disabled = true; discard.disabled = true; save.textContent = '保存中…'; note.textContent = '正在保存会话设置…'; note.classList.remove('form-error');
-    try {
-      const result = await action('session', { scope: session.scope, target_id: session.peerId, action: 'configure', settings: { ...values, imageMode: settings.imageMode } }, '会话设置已保存');
-      if (result && revision === submitted && sessionEditors.get(key) === editor) { dirtySessions.delete(key); sessionEditors.delete(key); if (dialog.contains(save)) dialog.close(); }
-      else if (result) note.textContent = '已保存提交的设置，仍有修改尚未保存。';
-      else { note.textContent = $('error').textContent || '当前有其他操作正在进行，请稍后重试。'; note.classList.add('form-error'); }
-    } finally {
-      delete save.dataset.saving; save.textContent = '保存会话设置';
-      const current = state.sessions.find((item: any) => sessionKey(item) === key);
-      save.disabled = Boolean(current?.busy || current?.queued) || !dirtySessions.has(key);
-      discard.disabled = !dirtySessions.has(key);
-    }
-  };
-  const management = document.createElement('div'); management.className = 'section';
-  const title = document.createElement('h3'); title.textContent = '上下文管理'; management.append(title);
-  for (const [name, label] of [['compact', '压缩历史'], ['reset', '重置上下文']]) {
-    const button = document.createElement('button'); button.id = `${name}Context`; button.textContent = label!; button.style.marginRight = '8px';
-    button.onclick = () => { void contextAction(state.sessions.find((item: any) => sessionKey(item) === key) || session, name!); };
-    management.append(button);
-  }
-  const progress = document.createElement('p'); progress.id = 'contextOperationStatus'; progress.className = 'context-operation'; progress.setAttribute('role', 'status');
-  const help = document.createElement('p'); help.className = 'notice'; help.textContent = '自动压缩由 Codex 原生机制管理，无需设置开关或比例阈值。也可手动压缩历史，聊天记录仍然保留。重置上下文会中止当前任务，让下一条消息开始新会话，保留历史存档和会话设置。';
-  management.append(progress, help);
-  editor.append(grid, imageModeField, note, actions, management); $('sessionSettingsBody').replaceChildren(editor); dialog.showModal(); renderContextOperation(session);
-}
+const { openSessionSettings, refreshSessionSettings, dirtySessions } = bindSessionSettings({
+  getState: () => state, sessionTitle, sessionIdentity, renderContextOperation, contextAction,
+  save: (session, settings) => action('session', { scope: session.scope, target_id: session.peerId, action: 'configure', settings }, '会话设置已保存'),
+});
 
 function openRenameSession(session: any): void {
   if (!session) return;
@@ -946,6 +869,7 @@ async function readStatus(discardAt?: number, knownRevision = ''): Promise<boole
       else renderImageMode();
     }
     const phase = renderConnection(state);
+    $('qqSymbol').dataset.ready = String(Boolean(state.connected));
     if (state.error) $('error').textContent = state.error;
     else if (connectionError && $('error').textContent === connectionError) $('error').textContent = '';
     connectionError = state.error;
@@ -995,6 +919,8 @@ async function account(): Promise<void> {
   try {
     const value = await api('account');
     accountReady = true;
+    $('login').textContent = value.authenticated ? '重新登录' : '登录 Codex';
+    $('codexSymbol').dataset.ready = String(Boolean(value.authenticated));
     showFeedback($('accountStatus'), value.authenticated ? `已登录 · ${value.type}${value.plan ? ' · ' + value.plan : ''}`
       : 'Codex 尚未登录，或当前提供商使用独立凭据。', value.authenticated ? 'success' : 'info');
   } catch (error) { showFeedback($('accountStatus'), `无法读取 Codex：${error instanceof Error ? error.message : error}`, 'error'); }
@@ -1012,9 +938,11 @@ async function catalog(): Promise<void> {
     for (const [id, values] of [['models', models.data.map((item: any) => item.model || item.id)], ['providers', catalog.providers.map((item: any) => item.id)]] as Array<[string, string[]]>) {
       $(id).replaceChildren(...values.map((value) => { const option = document.createElement('option'); option.value = value; return option; }));
     }
-    showFeedback($('catalogInfo'), `${models.data.length} 个模型 · ${catalog.skills.length} 个可用技能${catalog.skills.length ? '：' + catalog.skills.map((skill: any) => skill.name).join('、') : ''}`, 'success');
+    $('catalogSkills').hidden = !catalog.skills.length;
+    $('catalogSkillsList').textContent = catalog.skills.map((skill: any) => skill.name).join('、');
+    showFeedback($('catalogInfo'), `${models.data.length} 个模型 · ${catalog.skills.length} 个可用技能`, 'info');
   } catch (error) { showFeedback($('catalogInfo'), `读取失败：${error instanceof Error ? error.message : error}`, 'error'); }
-  finally { control.disabled = false; control.textContent = '刷新可用模型与技能'; control.setAttribute('aria-busy', 'false'); }
+  finally { control.disabled = false; control.textContent = '刷新列表'; control.setAttribute('aria-busy', 'false'); }
 }
 
 function bindNavigation(): void {
@@ -1034,6 +962,8 @@ function bindNavigation(): void {
   });
   document.querySelectorAll<HTMLElement>('[data-view-button]').forEach(button =>
     button.insertAdjacentHTML('afterbegin', icon(button.dataset.viewButton === 'sessions' ? 'chat' : 'gear')));
+  $('qqSymbol').innerHTML = icon('robot');
+  $('codexSymbol').innerHTML = icon('terminal');
   $('emptySymbol').innerHTML = icon('chat');
   $('manageBot').querySelector('.bot-symbol')!.insertAdjacentHTML('afterbegin', icon('robot'));
   $('manageBot').insertAdjacentHTML('beforeend', icon('more'));
@@ -1049,6 +979,12 @@ function bindNavigation(): void {
   };
   toggle.onclick = () => sidebar(document.body.dataset.sidebarHidden === 'true');
   document.addEventListener('keydown', event => {
+    if (!event.isComposing && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      const dialog = document.querySelector('dialog[open]');
+      if (dialog?.id === 'sessionSettingsDialog') { event.preventDefault(); $('saveSession').click(); }
+      else if (!dialog && view === 'settings') { event.preventDefault(); $(selectedSetting === 'live' ? 'saveLiveSettings' : 'save').click(); }
+      return;
+    }
     if (event.isComposing || !state || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k' || document.querySelector('dialog[open]')) return;
     event.preventDefault();
     if (compactLayout.matches) $('backToList').click();
@@ -1175,8 +1111,6 @@ function bindEvents(): void {
     } catch (error) { $('renameSessionError').textContent = error instanceof Error ? error.message : String(error); }
     finally { save.disabled = false; }
   };
-  const sessionDialog = $<HTMLDialogElement>('sessionSettingsDialog');
-  $('closeSessionSettings').onclick = () => sessionDialog.close();
   document.querySelectorAll<HTMLButtonElement>('[data-view-button]').forEach((button) => { button.onclick = () => setView(button.dataset.viewButton as View); });
   document.querySelectorAll<HTMLButtonElement>('#settingsNavigation [data-tab]').forEach((button) => { button.onclick = () => selectSetting(button.dataset.tab!); });
   $('listSearch').oninput = () => renderCollection();
@@ -1243,7 +1177,10 @@ function bindEvents(): void {
       const value = get(draft, path);
       set(patch, path, path === 'effort' && !value ? null : structuredClone(value));
     }
-    if (patch.access) patch.accessBaseline = structuredClone(savedDraft.access);
+    if (patch.access) {
+      patch.accessBaseline = structuredClone(savedDraft.access);
+      patch.accessAppId = savedDraft.appId;
+    }
     submittedModules = new Set(changedModules.keys());
     saveFeedback = undefined;
     const submitted = draftRevision; savingGlobal = true; updateHeader();
@@ -1271,6 +1208,9 @@ function bindEvents(): void {
     readingSettings = false; updateHeader();
   };
   $('refreshModels').onclick = () => { void catalog(); };
+  $('sessionModelFields').addEventListener('focusin', event => {
+    if (!catalogReady && event.target instanceof HTMLInputElement && event.target.hasAttribute('list')) void catalog();
+  });
   $('refreshAccount').onclick = () => { void account(); };
   $('login').onclick = async () => {
     const result = await action('login');
