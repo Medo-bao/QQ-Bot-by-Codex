@@ -59,7 +59,7 @@ export function sendResolvedMarkdown(
   content: string,
   opts?: { keyboard?: InlineKeyboard },
 ): Promise<unknown> {
-  if (target.scope === 'group' && target.replyUserId) {
+  if (target.scope === 'group' && target.replyUserId && !target.suppressMention) {
     const mention = groupMention(target.replyUserId);
     if (!content.startsWith(mention)) content = `${mention}\n${content}`;
   }

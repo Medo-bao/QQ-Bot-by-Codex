@@ -10,6 +10,8 @@ import { renderConnection } from './connection.ts';
 import { App } from '@modelcontextprotocol/ext-apps';
 import { pluginVersion } from '../version.ts';
 import { bindDesktopSessions } from './desktop-sessions.ts';
+import { bindAutomations } from './automations.ts';
+import { bindQueue } from './queue.ts';
 import { bindChatHistory, sessionKey } from './chat-history.ts';
 import { renderBindingQr } from './binding-qr.ts';
 import { bindLiveUi, hasLiveSettingsChanges, refreshLiveUi } from './live.ts';
@@ -80,7 +82,7 @@ const fields: Record<string, Field[]> = {
     { path: 'preset', label: '默认预设', help: '填入下方的预设 ID，留空使用普通会话。' },
   ],
   mentionFields: [
-    { path: 'requireMention', label: '群聊仅回复 @机器人的消息', kind: 'boolean', wide: true, help: '开启后普通群消息不触发回复；@全体成员按下方开关处理。' },
+    { path: 'requireMention', label: '群聊仅回复 @机器人的消息', kind: 'boolean', wide: true, help: '仅在单独开启 AI 群聊参与的群中，机器人还会选择性参与未 @ 的讨论。关闭此项将按普通消息逐条回复。' },
     { path: 'replyToEveryone', label: '@全体成员时回复', kind: 'boolean', wide: true, help: '关闭后，仅 @全体成员不会触发回复。同时 @机器人仍会回复。' },
   ],
   replyFields: [
@@ -148,9 +150,9 @@ const fields: Record<string, Field[]> = {
     { path: 'contextWindow', label: '默认上下文长度（Tokens）', kind: 'number', min: 0, help: '填 0 使用模型默认值。下一轮生效，实际容量以模型返回为准。' },
   ],
   queueFields: [
-    { path: 'messageHandling', label: '消息处理方式', kind: 'select', options: ['queue', 'steer'],
-      help: '插话会把同一发起人的新消息补充到当前任务。群里其他人的消息按队列处理。' },
-    { path: 'mergeQueuedText', label: '合并排队中的连续文字', kind: 'boolean', wide: true, help: '排队模式下，同一人 3 秒内连续发来的纯文字合并处理，最多 4 条。首条任务立即执行，引用、附件和本机消息单独处理。' },
+    { path: 'messageHandling', label: '消息处理方式', kind: 'select', options: ['queue', 'steer'], wide: true,
+      help: '按发起人区分时，同一人补充的消息会引导当前任务。其他人的消息按顺序等待，本机输入和 QQ 用户分别识别。' },
+    { path: 'mergeQueuedText', label: '合并排队中的连续文字', kind: 'boolean', wide: true, help: '同一人 3 秒内连续发来的排队文字合并处理，最多 4 条。引导消息、引用、附件和本机消息单独处理。' },
     { path: 'taskFeedback', label: 'QQ 排队与长任务提醒', kind: 'boolean', wide: true, help: '显示排队位置。任务运行满 60 秒仍无回复时提醒一次，可用 /bot-status 查看进度。' },
   ],
   limitFields: [
@@ -578,6 +580,8 @@ function renderChat(session: any): void {
       rename: () => openRenameSession(latest()),
       settings: section => openSessionSettings(latest(), section),
       direct: () => openDirectMessage(key),
+      automations: () => void openAutomations(latest(), state.config.appId),
+      queue: () => queue.open(latest(), state.config.appId),
       projects: () => void openDesktopSessions(key),
       send: () => submitChat(latest()),
       stop: async () => {
@@ -634,6 +638,7 @@ function renderChat(session: any): void {
   updateChatTools(effectiveModel(session), values.effort || state.config.presets?.[values.preset || state.config.preset]?.effort || state.config.effort || '',
     labels[permissions.sandbox] || '默认权限', values.cwd || session.cwd || state.config.cwd || '');
   renderTaskProgress(session.task, taskStatus);
+  queue.sync(session, state.config.appId);
   renderContextUsage(session);
   $('chatStop').hidden = !session.busy && !session.queued;
   $<HTMLButtonElement>('openDirectMessage').disabled = !state.connected || directSending;
@@ -656,10 +661,10 @@ async function submitChat(session: any, answer?: string): Promise<void> {
   if (selectedSession === key) $('chatSendError').textContent = '';
   if (selectedSession === key) updateSend(state.connected, true, record.draft);
   try {
-    await api('session', { scope: session.scope, target_id: session.peerId, action: 'chat', text });
+    const result = await api('session', { scope: session.scope, target_id: session.peerId, action: 'chat', text });
     if (!record.pending.length && qqCommands.has(text.split(/\s+/, 1)[0]!.toLowerCase())) {
       if (selectedSession === key) showFeedback($('feedback'), '命令已提交，回复将发往 QQ。', 'success');
-    } else if (!record.pending.length) record.optimistic.push({ id: `local-pending-${Date.now()}`, role: 'user', source: 'local', text, knownUserIds });
+    } else if (!record.pending.length && !result.waiting) record.optimistic.push({ id: `local-pending-${Date.now()}`, role: 'user', source: 'local', text, knownUserIds });
     if (!answer && record.draftRevision === submittedRevision) {
       record.draft = '';
       if (selectedSession === key) { const input = $<HTMLTextAreaElement>('chatInput'); input.value = ''; sizeComposer(input); }
@@ -822,6 +827,8 @@ async function contextAction(session: any, kind: string): Promise<void> {
   }
 }
 
+const openAutomations = bindAutomations(api, sessionTitle);
+const queue = bindQueue(api, sessionTitle, refresh);
 const { openSessionSettings, refreshSessionSettings, dirtySessions } = bindSessionSettings({
   getState: () => state, sessionTitle, sessionIdentity, renderContextOperation, contextAction,
   save: (session, settings) => action('session', { scope: session.scope, target_id: session.peerId, action: 'configure', settings }, '会话设置已保存'),

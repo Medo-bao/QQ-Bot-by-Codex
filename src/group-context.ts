@@ -8,6 +8,8 @@ import { isGroupMemberId, type GroupMember, type ReplyTarget } from './types.ts'
 
 export interface GroupContextEntry {
   id: string; role: 'user' | 'assistant'; senderId: string; senderName?: string; text: string;
+  excludeDiscussion?: boolean;
+  queued?: boolean;
   timestamp?: number; files?: Array<{ path?: string; name: string; contentType?: string; unavailable?: string }>;
 }
 interface State { threadId?: string; entries: GroupContextEntry[]; imageInputs?: string[]; submitted?: string[]; }
@@ -106,7 +108,25 @@ export class GroupContextStore {
     state.entries.push(entry); state.entries = state.entries.slice(-this.maxEntries);
     if (submitted) state.submitted = [...(state.submitted || []), entry.id].slice(-this.maxEntries);
     this.save(target);
-    appendFileSync(this.paths(target).archive, JSON.stringify({ type: 'message', ...entry }) + '\n', { mode: 0o600 });
+    const record = entry.queued ? { type: 'queued', id: entry.id, timestamp: entry.timestamp } : { type: 'message', ...entry };
+    appendFileSync(this.paths(target).archive, JSON.stringify(record) + '\n', { mode: 0o600 });
+  }
+  // Preserve the arrival boundary, but do not feed waiting or cancelled requests
+  // into an earlier turn as background when the user changes the queue order.
+  release(target: ReplyTarget, messages: { contextId?: string; text: string }[]) {
+    const entries = this.state(target).entries;
+    const records: string[] = [];
+    for (const message of messages) {
+      const entry = entries.find(item => item.id === message.contextId);
+      if (!entry?.queued) continue;
+      delete entry.queued;
+      if (entry.senderId === 'qqbot-local-ui') entry.text = message.text;
+      records.push(JSON.stringify({ type: 'message', ...entry }));
+    }
+    if (records.length) {
+      this.save(target);
+      appendFileSync(this.paths(target).archive, records.join('\n') + '\n', { mode: 0o600 });
+    }
   }
   attach(target: ReplyTarget, id: string, files: GroupContextEntry['files']): void {
     const entry = this.state(target).entries.find((item) => item.id === id); if (!entry || !files?.length) return;
@@ -120,7 +140,7 @@ export class GroupContextStore {
     const seen = new Set(state.submitted);
     // A reply completed while this question was queued belongs before the question.
     // Later user messages never do, even after a long wait for the desktop writer.
-    const prior = state.entries.slice(0, index).filter(entry => !omit.has(entry.id));
+    const prior = state.entries.slice(0, index).filter(entry => !entry.queued && !omit.has(entry.id));
     const late = state.entries.slice(index + 1).filter(entry => entry.role === 'assistant');
     const recall = /回顾|回忆|翻[看查]|聊天记录|之前说|还记得|上个月|昨天|上周|\b(recall|recap|remind me)\b/i.test(text);
     const intent = useFiles && attachmentIntent(text);
@@ -171,8 +191,9 @@ export class GroupContextStore {
         let entry: GroupContextEntry & { type: string };
         try { entry = JSON.parse(line); } catch { continue; }
         if (entry?.type === 'reset') { found.clear(); continue; }
+        if (entry?.id === id && (entry.type === 'queued' || entry.type === 'message')) break;
         if (entry?.type !== 'message' || !entry.id) continue;
-        if (entry.id === id) break;
+        if (entry.queued) continue;
         if (omit.has(entry.id) || start < end && (!entry.timestamp || entry.timestamp < +start || entry.timestamp >= +end)) continue;
         if (/我[发说传]的/.test(question) && entry.senderId !== sender) continue;
         if (lookup && ![entry.text, ...(entry.files || []).map(f => f.name)].some(s => s?.toLowerCase().includes(lookup.toLowerCase()))) continue;
@@ -183,6 +204,13 @@ export class GroupContextStore {
     finally { lines.close(); input.destroy(); }
     return [...found.values()];
   }
+  recent(target: ReplyTarget, count: number, through?: string) {
+    // Later attachments or reactions must not displace the text that started a review.
+    const entries = this.state(target).entries;
+    const end = through ? entries.findIndex(entry => entry.id === through) + 1 : entries.length;
+    return entries.slice(Math.max(0, end - count), end);
+  }
+
   get(target: ReplyTarget, id: string): GroupContextEntry | undefined { return this.state(target).entries.find(entry => entry.id === id); }
 
   async members(target: ReplyTarget): Promise<GroupMember[]> {

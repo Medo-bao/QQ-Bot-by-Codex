@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3 - 2026-12-21
+
+- Keep early follow-ups with the requester's original turn and separate steering capacity from other members' queued work. Show both counts in the progress bar and QQ status.
+- Inspect and reorder each chat’s waiting list, edit local queued text, cancel one item or clear waiting items. Use `/bot-queue` and `/bot-cancel ID` in QQ to manage your own waiting items.
+- Set reminders and schedule messages from the clock in each conversation. Choose one-time, daily, weekday or weekly delivery. QQ commands let you list or cancel your own schedules.
+- Restore schedules after a restart. Only messages due in the last 15 minutes are eligible for catch-up. Delivery history shows why a message was missed.
+- Enable AI participation for individual groups. It is off by default. Set topics, decision intervals, daily reply limits and quiet hours. The AI decides whether to reply in a separate session without tools.
+- Keep pending decisions through reactions, attachments and follow-up text. Set a separate cooldown after delivery and see live status, interruptions, silence and delivery results.
+
 ## 0.1.2 - 2026-12-17
 
 - Keep QQ conversations and role instructions separate from desktop projects. Use Project conversations to create a desktop chat or send a task to an existing one.

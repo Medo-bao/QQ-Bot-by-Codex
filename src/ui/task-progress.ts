@@ -13,6 +13,9 @@ export function renderTaskProgress(task: Task, label: string) {
   status.textContent = label;
   status.hidden = !label;
   const panel = document.getElementById('chatProgress')!;
+  const open = document.getElementById('openQueue')!;
+  open.hidden = !task;
+  open.querySelector('span')!.textContent = task?.waiting ? '排队 ' + task.waiting + ' 项' : '查看队列';
   window.clearInterval(ticker);
   panel.hidden = !task;
   if (!task) return;
@@ -20,14 +23,14 @@ export function renderTaskProgress(task: Task, label: string) {
   const steps = document.createElement('span');
   const queue = document.createElement('span');
   steps.textContent = [task.merged ? '合并 ' + (task.merged + 1) + ' 条消息' : '',
+    task.guiding ? '正在引导 ' + task.guiding + ' 条' : '', task.guided ? '已引导 ' + task.guided + ' 条' : '',
     task.completedSteps ? '已完成 ' + task.completedSteps + ' 步' : ''].filter(Boolean).join(' · ');
   panel.replaceChildren(clock, steps, queue);
   const update = () => {
     if (!clock.isConnected) { window.clearInterval(ticker); return; }
     if (document.visibilityState === 'hidden') return;
     if (task.startedAt) clock.textContent = '已运行 ' + duration(task.startedAt);
-    if (task.waiting) queue.textContent = '排队 ' + task.waiting + ' 项' +
-      (task.oldestQueuedAt ? ' · 最早已等待 ' + duration(task.oldestQueuedAt) : '');
+    if (task.oldestQueuedAt) queue.textContent = '最早已等待 ' + duration(task.oldestQueuedAt);
   };
   update();
   // Update only the clocks between status polls. Keep the live region limited to phase changes.

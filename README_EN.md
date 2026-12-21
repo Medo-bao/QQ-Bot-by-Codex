@@ -6,7 +6,7 @@ Send a task from QQ on your phone and let Codex work on your computer. Get repli
 
 ![The plugin shows private and group chats on the left. A website review on the right includes elapsed time, two steps and a checklist attachment.](assets/readme/conversation.png)
 
-*Screenshots use sample chats and projects. The interface is in Chinese.* · [0.1.2 changelog](CHANGELOG_EN.md) · [Releases](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases) · [MIT license](LICENSE)
+*Screenshots use sample chats and projects. The interface is in Chinese.* · [0.1.3 changelog](CHANGELOG_EN.md) · [Releases](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases) · [MIT license](LICENSE)
 
 Each private chat and group has its own Codex context. Ordinary conversations stay in the plugin. To work in a specific desktop project, use [Project conversations](#project-conversations). The plugin can use your existing Codex sign-in. DSH is optional.
 
@@ -64,7 +64,7 @@ codex plugin list
 <details>
 <summary>Build a portable ZIP for another computer</summary>
 
-After installing the source dependencies, run `npm.cmd run package:portable` to create `release/qqbot-local-0.1.2.zip`. On the other computer, extract the entire ZIP and run `.\scripts\install.ps1`. This skips npm dependency installation. Node.js and Codex are still required.
+After installing the source dependencies, run `npm.cmd run package:portable` to create `release/qqbot-local-0.1.3.zip`. On the other computer, extract the entire ZIP and run `.\scripts\install.ps1`. This skips npm dependency installation. Node.js and Codex are still required.
 
 Transfer only the generated ZIP. Keep each machine’s plugin cache, credentials, sign-in data and thread mappings private. The installer pins the target machine’s Node.js path in the installed copy.
 
@@ -113,7 +113,9 @@ If only the ping works, [check your Codex sign-in and model connection](#trouble
 
 - **Interim replies** are on by default under **设置 → 回复与提示词**. Complete public progress messages can reach QQ while work continues. The final answer follows separately. Reasoning summaries, execution plans and command logs stay out of interim messages. Turn off the option to keep progress in the plugin.
 - **Duration** appears above replies when Codex records it. Expand the row to inspect steps. Timing excludes queueing and QQ delivery after the turn ends.
-- **Queue or steer** under **设置 → 运行设置**. Queueing is the default. Steering lets the requester add input to the active turn while other group members wait in the queue.
+- **消息处理方式** under **设置 → 运行设置** defaults to queueing all messages. Select **同用户引导，其他人排队** to steer the active turn with follow-ups from its requester, even when others are waiting. The plugin matches the chat and sender ID. Local input has its own identity. Group mention and access rules still apply.
+- **Steering** waits for the original task to start if a follow-up arrives during setup. Completed turns and explicit rejections fall back to the queue. An uncertain acknowledgement is never replayed. The progress bar and `/bot-status` show steering and queue counts.
+- **排队消息** opens from the composer’s **＋** menu or the progress bar. Expand a message, move it to the top, move it up or down, edit queued local text, cancel an item or clear the waiting list. Merged messages move or cancel together. Actions affect only waiting items in this chat. The active task continues. The queue lives in memory and is never replayed after shutdown.
 - **Notifications** report queue position and send at most one reminder after 60 seconds without a reply. The plugin skips reminders while awaiting input, after sending images or when the passive reply quota is low. It tries to reserve one reply for the final answer.
 - **Merging** combines up to four queued plain-text messages from the same sender within three seconds, up to 2,000 characters. Idle chats start immediately. Commands, attachments, quotes and local input stay separate. Duplicate gateway deliveries are filtered during processing and for five minutes afterward.
 
@@ -168,6 +170,32 @@ Use **试听与发送** to preview or download a WAV. Open **QQ 投递** to choo
 
 </details>
 
+## Proactive messages
+
+Open the clock in the conversation header or choose **＋ → 主动消息**. Each schedule belongs to the current chat and uses the computer's local clock.
+
+| Goal | Example |
+| --- | --- |
+| Set a reminder | `/remind 10m Drink water` |
+| Send a message at a given time | `/schedule 18:00 Bring the camera` or use a date and time such as `2027-01-02 18:00` |
+| Repeat a task | `/remind weekdays 18:00 Write my report`. Choose daily, weekdays (Monday to Friday) or weekly starting on the first scheduled day. |
+| View or cancel | `/reminders` lists your schedules. Use `/cancel-reminder ID` to cancel one. Desktop users can manage all schedules in the current chat. |
+
+Schedules use no model calls. QQ commands follow access and command permissions. Use the desktop for restricted chats. After a disconnect, only jobs due within the last 15 minutes are eligible for catch-up. Check the delivery history before resending anything. Failed or uncertain deliveries are never replayed automatically.
+
+**AI 群聊参与** is opt-in per group. Keep the global mention requirement enabled, then choose optional topics in each group. The default cap is six replies per day, with quiet hours from 23:00 to 08:00.
+
+| Setting | Behavior |
+| --- | --- |
+| Decision interval | Defaults to 15 minutes. Silent decisions and errors count. A direct mention can interrupt a decision without starting the interval. |
+| Reply cooldown | Starts when QQ confirms delivery. Defaults to 15 minutes or the existing group's decision interval. Set to zero to disable. |
+
+After both timers expire, new text delivered by QQ can trigger a decision. Text is batched for six seconds of quiet, up to 20 seconds total. Reactions and files leave the timer intact. Follow-up text does not cancel a decision in progress. Open **AI 群聊参与** for live status and the last outcome.
+
+Each model call uses quota. The AI considers authorized text among the last ten messages from the past three minutes, without attachments or computer tools.
+
+The group owner should enable **机器人主动在群聊内发言** on the bot's QQ group profile to allow delivery outside the reply window.
+
 ## Project conversations
 
 If you discuss a website redesign in QQ, you can ask Codex to review the mobile layout in the website project while keeping your QQ conversation intact.
@@ -219,6 +247,8 @@ Pairing codes for private, group or command allowlists expire in ten minutes. Re
 | `/effort`, `/effort high` | Inspect or change reasoning effort |
 | `/stop` | Interrupt the current task and cancel queued tasks |
 | `/bot-status` | Conversation, task progress, last turn duration, queue and OpenID information |
+| `/bot-queue` | List your positions and item IDs in this chat without echoing message content |
+| `/bot-cancel ID` | Cancel one of your waiting items using the ID from a notification or `/bot-queue` |
 | `/bot-retry` | Retry the last undelivered text in the original chat as the original sender. Skips confirmed chunks and never reruns the task. |
 | `/bot-me` | Your sender OpenID, plus the group OpenID in group chats |
 | `/bot-ping`, `/bot-version`, `/bot-help` | Connectivity, version and help |
@@ -250,6 +280,7 @@ The default data directory is `$CODEX_HOME/qqbot`, usually `~/.codex/qqbot`. Set
 | `codex-home/` | The bot's separate Codex runtime data |
 | `runtime.log` | Background logs |
 | `desktop-jobs.json` | Local project-task dispatch records |
+| `automations.json` | Per-chat schedules, recent delivery records and group participation settings |
 
 When `storageDir` is empty, archives go under `storage` in the data directory. History, attachments and generated files are separated by bot and chat. Renaming a conversation or resetting context keeps the archives. Redact credentials, OpenIDs, private messages and personal paths before sharing diagnostics.
 
@@ -274,7 +305,7 @@ node dist/cli.js stop      # Stop QQ and bot tasks
 node dist/cli.js shutdown  # Close the shared service and settings page
 ```
 
-Upgrading from 0.1.1 keeps independent chats and settings. Wait for active work to finish, update the source, reinstall, and refresh the plugin. If you tried experimental desktop history storage, save new exchanges and pending replies and restore the independent mappings in that build first.
+Upgrading from 0.1.1 or 0.1.2 keeps independent chats and settings. Wait for active work to finish, update the source, reinstall, and refresh the plugin. If you tried experimental desktop history storage, save new exchanges and pending replies and restore the independent mappings in that build first.
 
 </details>
 

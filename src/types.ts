@@ -27,6 +27,8 @@ export interface ReplyTarget {
   eventId?: string;
   /** 群聊本轮提问者，用于 @ 回复及选择同一成员的有效消息 ID。 */
   replyUserId?: string;
+  /** Match the sender's reply window without pinging them for a group-wide post. */
+  suppressMention?: boolean;
 }
 
 /** SDK 原始消息附件（snake_case 字段，来自 QQ 网关 C2C_MESSAGE_CREATE） */

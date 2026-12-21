@@ -17,6 +17,7 @@ export interface IncomingMessage {
   target: ReplyTarget;
   senderId: string;
   senderName?: string;
+  senderIsBot?: boolean;
   text: string;
   botMention?: string;
   envelope?: string;
@@ -197,7 +198,7 @@ export class QQTransport implements ChatTransport {
       const botMention = prefix && prefix[1] === context.state.qqbotMention ? prefix[0] : undefined;
       try {
         await onMessage({ target, senderId: message.senderId, senderName: message.senderName, text: message.content,
-          botMention,
+          botMention, senderIsBot: message.senderIsBot || message.senderId === this.botUserId,
           shouldAnswer: mention?.shouldAnswer !== false,
           attachments: (message.attachments || []) as RawAttachment[],
           receivedAt: context.receivedAt,

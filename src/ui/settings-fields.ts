@@ -8,8 +8,8 @@ labels.api = 'OpenAI 图片 API';
 labels.inherit = '跟随文件发送设置';
 labels.automatic = '自动发图';
 labels.manual = '按需发图';
-labels.queue = '排队';
-labels.steer = '插话';
+labels.queue = '全部排队';
+labels.steer = '同用户引导，其他人排队';
 export const get = (object: any, path: string): any => path.split('.').reduce((value, key) => value?.[key], object);
 export const set = (object: any, path: string, value: any) => { const keys = path.split('.'); const final = keys.pop()!; const owner = keys.reduce((value, key) => value[key] ||= {}, object); owner[final] = value; };
 

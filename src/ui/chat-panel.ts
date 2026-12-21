@@ -8,6 +8,8 @@ interface PanelActions {
   rename: () => void;
   settings: (section?: 'permissionMode' | 'cwd' | 'context') => void;
   direct: () => void;
+  automations: () => void;
+  queue: () => void;
   projects: () => void;
   stop: () => Promise<void>;
   send: () => Promise<void>;
@@ -27,6 +29,7 @@ export function mountChatPanel(key: string, draft: string, actions: PanelActions
     <div class="chat-header-actions">
       <button id="openDesktopSessions" title="项目会话" aria-label="项目会话">${icon('folder')}<span>项目会话</span></button>
       <button id="openDirectMessage" title="直接发送到 QQ，不经过 AI" aria-label="直接发送">${icon('send')}<span>直接发送</span></button>
+      <button id="openAutomations" class="tool-button" title="主动消息 · 定时提醒与群聊参与" aria-label="主动消息">${icon('clock')}</button>
       <button id="openSessionSettings" class="tool-button" title="会话设置" aria-label="会话设置">${icon('sliders')}</button>
     </div>
   </header>`;
@@ -43,6 +46,7 @@ export function mountChatPanel(key: string, draft: string, actions: PanelActions
       <div class="work-status">
         <span id="chatTaskStatus" class="chat-task-status" role="status" hidden></span>
         <div id="chatProgress" class="task-progress" hidden></div>
+        <button type="button" id="openQueue" aria-haspopup="dialog" title="管理排队消息" hidden>${icon('queue')}<span></span></button>
       </div>
       <form id="chatComposer" class="composer-box">
         <textarea id="chatInput" rows="1" aria-label="输入消息" placeholder="继续对话，或输入 / 查看命令" title="Enter 发送，Shift+Enter 换行"></textarea>
@@ -68,6 +72,8 @@ export function mountChatPanel(key: string, draft: string, actions: PanelActions
       <p id="chatSendError" role="alert"></p>
       <div class="composer-menu" id="chatMenu" hidden>
         <button data-menu-action="openDirectMessage">${icon('send')}直接发送文字或文件</button>
+        <button data-menu-action="openQueue">${icon('queue')}排队消息</button>
+        <button data-menu-action="openAutomations">${icon('clock')}主动消息</button>
         <button data-menu-action="openDesktopSessions">${icon('folder')}项目会话</button>
         <button data-menu-action="openSessionSettings">${icon('sliders')}会话设置</button>
         <hr><button id="pickCommand">${icon('command')}会话命令<kbd>/</kbd></button>
@@ -124,6 +130,8 @@ export function mountChatPanel(key: string, draft: string, actions: PanelActions
   $('chatLocation').onclick = () => actions.settings('cwd');
   $('manageContext').onclick = () => { closeMenus(); actions.settings('context'); };
   $('openDirectMessage').onclick = actions.direct;
+  $('openAutomations').onclick = actions.automations;
+  $('openQueue').onclick = actions.queue;
   $('openDesktopSessions').onclick = actions.projects;
   $('chatStop').onclick = () => void actions.stop();
   plus.onclick = () => {
@@ -181,6 +189,8 @@ export function mountChatPanel(key: string, draft: string, actions: PanelActions
   const commands = [
     ['/bot-status', '查看任务进度'], ['/compact', '压缩当前会话历史'], ['/new', '重置 QQ 会话上下文'],
     ['/model', '查看或切换模型'], ['/bot-help', '查看全部命令'], ['/stop', '中止任务并取消排队'],
+    ['/remind', '定时提醒 · 10m 喝水'], ['/schedule', '定时发送 · 每天 09:00 早安'],
+    ['/reminders', '查看定时任务'], ['/cancel-reminder', '按编号取消定时任务'],
   ] as const;
   const showCommands = () => {
     const value = input.value.toLowerCase();

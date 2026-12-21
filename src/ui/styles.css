@@ -440,6 +440,9 @@ button.scroll-latest:hover:enabled { background: var(--bg); }
 .chat-task-status::before { content: ""; width: 10px; height: 10px; margin-right: 8px; border: 1.5px solid var(--input-line); border-top-color: currentColor; border-radius: 50%; animation: context-spin 1s linear infinite; }
 .task-progress { font-variant-numeric: tabular-nums; }
 .task-progress span:empty { display: none; }
+#openQueue { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; padding: 4px 9px; background: var(--hover); border: 0; border-radius: 8px; color: var(--secondary); font-size: 12px; }
+#openQueue:hover { background: var(--selected); color: var(--text); }
+#openQueue .glyph { width: 15px; height: 15px; }
 .composer-box {
   border: 1px solid var(--input-line); background: var(--panel); box-shadow: var(--shadow);
   padding: 13px 11px 10px; border-radius: 21px; transition: border-color .15s, box-shadow .15s;
@@ -517,6 +520,88 @@ dialog::backdrop { background: #0005; }
 .dialog-body { container: dialog / inline-size; padding: 20px 26px 24px; overflow-y: auto; min-height: 0; }
 .dialog-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 24px; }
 .dialog-actions .row { justify-content: flex-end; }
+#queueDialog { width: min(620px, calc(100vw - 24px)); }
+#queueDialog .dialog-header { border: 0; padding-bottom: 12px; }
+#queueDialog .dialog-body { padding-top: 4px; padding-bottom: 12px; }
+#queueCurrent { background: var(--hover); padding: 12px 15px; border-radius: 12px; margin-bottom: 12px; }
+#queueCurrent > div, #queueItems li > div:first-of-type > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+#queueCurrent strong { color: var(--info); display: inline-flex; align-items: center; gap: 7px; }
+#queueCurrent strong::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+#queueCurrent time { margin-left: auto; }
+#queueDialog time { font-variant-numeric: tabular-nums; }
+.queue-heading, #queueFooter { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.queue-heading { min-height: 38px; }
+.queue-heading h3 { font-size: 14px; }
+#queueClear { background: transparent; border: 0; padding: 4px 8px; font-size: 12px; }
+#queueClear:hover, .queue-controls button:last-child:hover { background: color-mix(in srgb, var(--error) 9%, transparent); color: var(--error); }
+#queueItems { margin: 0; list-style: none; padding: 0; }
+#queueItems li { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: start; gap: 8px; border-top: 1px solid var(--line); padding: 14px 0; }
+#queueItems li > span { font-variant-numeric: tabular-nums; text-align: center; font-size: 12px; color: var(--muted); }
+#queueItems form { grid-column: 2 / -1; display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+#queueItems textarea { width: 100%; resize: vertical; }
+.queue-controls { display: flex; align-self: center; }
+.queue-controls .glyph { width: 16px; height: 16px; }
+.queue-controls button:disabled { opacity: .24; }
+#queueDialog .queue-text { display: -webkit-box; width: 100%; margin-top: 4px; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; text-align: left; overflow-wrap: anywhere; white-space: pre-wrap; padding: 0; border: 0; border-radius: 2px; background: transparent; font-size: 14px; font-weight: 400; line-height: 1.55; }
+#queueDialog .queue-text[aria-expanded="true"] { display: block; user-select: text; }
+#queueEmpty { padding: 24px 0 30px; text-align: center; font-size: 13px; color: var(--muted); }
+#queueFooter { border-top: 1px solid var(--line); padding: 14px 26px 16px; flex-wrap: wrap; }
+#queueFeedback { color: var(--muted); font-size: 12px; }
+#queueFeedback.queue-error { color: var(--error); }
+#queueConfirm { margin-left: auto; }
+@container dialog (max-width: 465px) {
+  #queueItems li { grid-template-columns: 20px minmax(0, 1fr); gap: 4px; padding-block: 10px; }
+  .queue-controls { grid-column: 2; justify-self: end; }
+  #queueCurrent time { margin-left: 0; }
+}
+@media (max-width: 600px) { #queueFooter { padding: 12px 16px; } }
+#automationDialog { width: min(602px, calc(100vw - 24px)); }
+#automationDialog .dialog-header { border: 0; padding-bottom: 14px; }
+#automationDialog .dialog-body { padding-top: 16px; }
+.auto-switch { display: flex; gap: 22px; margin-inline: 26px; border-bottom: 1px solid var(--line); }
+.auto-switch button {
+  border: 0; border-radius: 0; border-bottom: 2px solid transparent; margin-bottom: -1px;
+  padding: 6px 1px 10px; background: transparent; color: var(--muted);
+}
+.auto-switch button[aria-pressed="true"] { color: var(--text); border-bottom-color: currentColor; font-weight: 600; }
+#automationFeedback { margin: 0 0 12px; color: var(--info); }
+#automationDialog .form-error { color: var(--error); overflow-wrap: anywhere; }
+#automationFields { margin: 0; padding: 0; border: 0; min-width: 0; }
+#automationFields :is(input:not([type="checkbox"]), select, textarea) { width: 100%; min-width: 0; }
+#automationFields textarea { min-height: 64px; }
+#scheduleForm, #discussionPane, #discussionOptions { display: grid; gap: 16px; }
+.auto-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 12px; }
+#scheduleForm .auto-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(220px, 1.75fr); }
+.auto-action, .auto-list-title, .auto-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.auto-action button, .auto-item button { flex: none; }
+.auto-action .notice, #scheduleList .notice { margin: 0; }
+.auto-action .primary { padding: 7px 16px; }
+.auto-list-title { border-top: 1px solid var(--line); padding: 14px 0 6px; margin-top: 20px; }
+.auto-list-title h3 { font-size: 14px; }
+.auto-item { padding: 10px 0; overflow-wrap: anywhere; }
+.auto-item + .auto-item { border-top: 1px solid var(--line); }
+.auto-item small, #discussionStatus small { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+.auto-item p { margin-top: 3px; white-space: pre-wrap; }
+#scheduleHistory { margin-top: 14px; font-size: 13px; }
+#scheduleHistory summary { cursor: pointer; color: var(--secondary); }
+.discussion-limits { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#discussionOptions .discussion-hint { margin: -8px 0 0; line-height: 1.6; }
+#discussionStatus { display: flex; align-items: baseline; gap: 5px 12px; flex-wrap: wrap; padding: 12px 14px; background: var(--hover); border-radius: 10px; }
+#discussionStatus strong { font-size: 13px; font-weight: 550; }
+#discussionStatus small { margin-left: auto; }
+#discussionStatus p { flex-basis: 100%; font-size: 13px; color: var(--secondary); overflow-wrap: anywhere; }
+#automationFields .auto-footnote { margin: 14px 0 0; }
+#automationFields .auto-permission { border-top: 1px solid var(--line); margin: 16px 0 0; padding-top: 12px; }
+@container dialog (max-width: 498px) {
+  .discussion-limits { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .discussion-limits label:last-child { grid-column: 1 / -1; }
+  #scheduleForm .auto-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #scheduleForm .auto-row label:last-child { grid-column: 1 / -1; }
+  .auto-action { flex-wrap: wrap; }
+  .auto-action .primary { margin-left: auto; }
+  #automationFields .field > span { font-size: 12px; }
+}
+@media (max-width: 600px) { .auto-switch { margin-inline: 16px; } }
 /* The host owns a floating chat button outside the iframe. Only budget the
    part of its corner that isn't already covered by the centered page gutter. */
 body[data-transport="mcp"] { --host-corner: 60px; }

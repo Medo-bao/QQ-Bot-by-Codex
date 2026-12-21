@@ -362,6 +362,92 @@
     <div class="dialog-actions"><span class="notice">Ctrl+Enter 发送</span><div class="row"><button id="cancelDirectMessage" type="button">取消</button><button id="sendDirectMessage" class="primary" type="submit">发送到 QQ</button></div></div>
   </form>
 </dialog>
+<dialog id="queueDialog" aria-labelledby="queueTitle">
+  <header class="dialog-header">
+    <div><h2 id="queueTitle">排队消息</h2><p id="queuePeer"></p></div>
+    <div class="row">
+      <button id="queueRefresh" class="tool-button" title="刷新队列" aria-label="刷新队列"></button>
+      <button id="queueClose" class="tool-button" aria-label="关闭排队消息"></button>
+    </div>
+  </header>
+  <div class="dialog-body">
+    <section id="queueCurrent" hidden></section>
+    <div class="queue-heading">
+      <h3 id="queueCount"></h3>
+      <button id="queueClear" class="danger" hidden>清空排队</button>
+    </div>
+    <ol id="queueItems" aria-labelledby="queueCount"></ol>
+    <p id="queueEmpty" hidden>没有等待中的消息</p>
+  </div>
+  <footer id="queueFooter">
+    <p id="queueFeedback" role="status"></p>
+    <div id="queueConfirm" class="row" hidden>
+      <button id="queueBack">返回</button><button id="queueApply" class="danger"></button>
+    </div>
+  </footer>
+</dialog>
+<dialog id="automationDialog" aria-labelledby="automationTitle">
+  <header class="dialog-header">
+    <div><h2 id="automationTitle">主动消息</h2><p id="automationPeer"></p></div>
+    <button type="button" id="automationClose" class="tool-button" aria-label="关闭主动消息"></button>
+  </header>
+  <div id="automationSwitch" class="auto-switch" role="group" aria-label="主动消息功能">
+    <button id="scheduleTab" aria-controls="schedulePane" aria-pressed="true">定时任务</button>
+    <button id="discussionTab" aria-controls="discussionPane" aria-pressed="false">AI 群聊参与</button>
+  </div>
+  <div class="dialog-body">
+    <div id="automationFeedback" role="status" aria-live="polite" hidden></div>
+    <fieldset id="automationFields" disabled>
+      <section id="schedulePane">
+        <form id="scheduleForm">
+          <div class="auto-row">
+            <label class="field"><span>发送方式</span><select id="scheduleKind"><option value="reminder">提醒</option><option value="message">原文发送</option></select></label>
+            <label class="field"><span>重复</span><select id="scheduleRepeat"><option value="once">仅一次</option><option value="daily">每天</option><option value="weekdays">周一至周五</option><option value="weekly">每周</option></select></label>
+            <label class="field"><span id="scheduleTimeLabel">发送时间</span><input type="datetime-local" id="scheduleTime" required></label>
+          </div>
+          <label class="field"><span>消息内容</span><textarea id="scheduleText" maxlength="1000" rows="3" required placeholder="例如，带上会议记录和投影转接头"></textarea></label>
+          <div class="auto-action">
+            <span id="scheduleHint" class="notice"></span>
+            <button class="primary" type="submit" id="scheduleCreate">添加提醒</button>
+          </div>
+        </form>
+        <div class="auto-list-title"><h3 id="scheduleListTitle">待发送</h3>
+          <button class="tool-button" id="scheduleRefresh" title="刷新任务" aria-label="刷新任务"></button>
+        </div>
+        <div id="scheduleList"></div>
+        <details id="scheduleHistory"><summary>最近的发送记录</summary><div id="scheduleHistoryList"></div></details>
+        <p class="notice auto-footnote">按本机时间执行。保持电脑开机、插件在线，离线后仅补发最近 15 分钟内到期的任务。</p>
+      </section>
+      <form id="discussionPane" hidden>
+        <label class="field toggle">
+          <span>让 AI 选择时机参与讨论</span>
+          <small>仅限本群。未被 @ 时，AI 可根据近期文字简短回应，也可以保持沉默。</small>
+          <input type="checkbox" id="discussionEnabled">
+        </label>
+        <div id="discussionOptions">
+          <label class="field"><span>感兴趣的话题</span><textarea rows="2" maxlength="300" id="discussionTopics" placeholder="例如，只在有人讨论摄影技巧、镜头选择时参与。留空不限话题。"></textarea></label>
+          <div class="auto-row discussion-limits">
+            <label class="field"><span>判断间隔（分钟）</span><input id="discussionInterval" type="number" min="1" max="240" required></label>
+            <label class="field"><span>发言冷却（分钟）</span><input id="discussionCooldown" type="number" min="0" max="1440" required></label>
+            <label class="field"><span>每日上限（次）</span><input id="discussionLimit" type="number" min="1" max="50" required></label>
+          </div>
+          <p class="notice discussion-hint">判断间隔限制模型调用频率。发言冷却从发送成功后算起，设为 0 可关闭。两段时间都结束后，新消息才会触发判断。</p>
+          <label class="field toggle"><span>免打扰时段</span><small>不影响定时任务和 @ 机器人的消息。</small><input id="discussionQuiet" type="checkbox"></label>
+          <div id="discussionHours" class="auto-row">
+            <label class="field"><span>开始</span><input id="discussionFrom" type="time" required></label>
+            <label class="field"><span>结束</span><input id="discussionTo" type="time" required></label>
+          </div>
+        </div>
+        <div id="discussionStatus" role="status"></div>
+        <div class="auto-action">
+          <span class="notice">每次判断都会使用模型额度。只读取本群获准成员近期文字，不使用工具。</span>
+          <button type="submit" class="primary" id="discussionSave">保存设置</button>
+        </div>
+      </form>
+      <p class="notice auto-permission" id="automationGroupNote">群主需在 QQ 群机器人资料卡中开启「机器人主动在群聊内发言」，否则超出回复时限后可能无法送达。</p>
+    </fieldset>
+  </div>
+</dialog>
 <dialog id="desktopSessionsDialog" aria-labelledby="desktopSessionsTitle" class="desktop-dialog">
   <header class="dialog-header">
     <div><h2 id="desktopSessionsTitle">Codex 项目会话</h2><p id="desktopSource"></p></div>

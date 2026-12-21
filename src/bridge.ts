@@ -5,7 +5,10 @@ import { relayDesktopTurn, type DesktopPhase } from './native-writer.ts';
 import { NativeReplies } from './native-replies.ts';
 import { PendingReplies, QQDeliveryError } from './pending-replies.ts';
 export { QQDeliveryError } from './pending-replies.ts';
-import { qqCommands } from './qq-commands.ts';
+import { qqCommands, scheduleCommands } from './qq-commands.ts';
+import { Automations } from './automations.ts';
+import { reminderShortcut, scheduleHelp } from './schedule.ts';
+import { discuss, discussionText } from './group-discussion.ts';
 import { dynamicTools } from './qq-tools.ts';
 import { formatTurnDuration, turnDurationMs } from './turn-timing.ts';
 import { TurnActivity } from './turn-activity.ts';
@@ -125,6 +128,7 @@ const hotSettings = new Set(['live', 'imageGeneration', 'access', 'messageHandli
 
 export class QQBridge {
   private readonly pendingReplies: PendingReplies;
+  private readonly automations: Automations;
   private readonly receipts = new MessageReceipts();
   private readonly attachmentJobs = new Map<string, Promise<void>>();
   private readonly peers = new Map<string, Peer>();
@@ -161,6 +165,35 @@ export class QQBridge {
     this.native = new NativeConversations(directory, this.storage.root, this.sidebar);
     this.references = new MessageReferenceStore(this.storage);
     this.groupContext = new GroupContextStore(this.storage, Math.max(100, config.historyLimit * 2 + config.maxQueue + 10));
+    const lookup = (t: ReplyTarget) => this.peers.get([config.appId, t.scope, t.targetId].join(':'));
+    this.automations = new Automations(directory, config.appId, {
+      online: () => !this.closing && (!transport.connectionStatus || transport.connectionStatus().state === 'connected'),
+      allowed: (t, sender) => sender ? this.allowed(t, sender) : this.destinationAllowed(t),
+      canSchedule: (target, creator) => {
+        const peer = lookup(target);
+        if (!peer || !this.destinationAllowed(target)) return false;
+        if (!creator) return true;
+        const { commandMode, commandAllow } = config.access;
+        return !this.restricted(peer) && this.allowed(target, creator) &&
+          (commandMode === 'open' || commandMode === 'allowlist' && commandAllow.includes(creator));
+      },
+      canReview: () => config.requireMention,
+      idle: target => {
+        const peer = lookup(target);
+        return !!peer && !peer.active && !peer.queued && !peer.waiting && peer.contextOperation?.status !== 'running' &&
+          !this.broker.list().some(p => p.target.scope === 'group' && p.target.targetId === target.targetId);
+      },
+      review: (target, topics, signal, contextId) => this.reviewGroup(lookup(target)!, topics, signal, contextId),
+      send: async (target, text) => {
+        await this.send(target, text);
+        if (target.scope === 'group') {
+          try {
+            this.groupContext.append(target, { id: 'proactive:' + randomUUID(), role: 'assistant', senderId: 'qqbot',
+              senderName: 'QQ Bot', text, timestamp: Date.now() });
+          } catch { this.logger.warn('主动消息已发送，群上下文写入失败。'); }
+        }
+      },
+    }, logger);
     for (const [key] of this.sessions.entries()) {
       if (!key.startsWith(`${config.appId}:`)) continue;
       const [scope, ...target] = key.slice(config.appId.length + 1).split(':');
@@ -215,6 +248,7 @@ export class QQBridge {
       await this.media.cleanup(this.storage.paths(peer.target).attachments);
     }
     await this.transport.connect((message) => this.handleMessage(message), (event) => this.handleInteraction(event));
+    this.automations.start();
     this.idleTimer = setInterval(() => { void this.evictIdle(); }, Math.min(this.config.sessionIdleTimeout || 60000, 60000));
     this.idleTimer.unref();
     await this.media.cleanup();
@@ -287,7 +321,7 @@ export class QQBridge {
     }
     const phase = peer.desktopState?.phase;
     if (phase === 'running' || phase === 'waiting') return { phase: phase === 'waiting' ? '桌面等待确认' : '桌面正在执行',
-      startedAt: undefined, completedSteps: 0, waiting: 0, oldestQueuedAt: undefined, merged: 0 };
+      startedAt: undefined, completedSteps: 0, waiting: 0, oldestQueuedAt: undefined, merged: 0, revision: '', guiding: 0, guided: 0 };
   }
 
   status() {
@@ -322,10 +356,13 @@ export class QQBridge {
 
   applyThreadSettings(config: BotConfig): void {
     if (JSON.stringify(config) === JSON.stringify(this.config)) return;
+    const discussionChanged = (['access', 'requireMention', 'groupPrompt', 'preset', 'presets', 'model', 'modelProvider'] as const)
+      .some(key => JSON.stringify(config[key]) !== JSON.stringify(this.config[key]));
     // Invalidate only changed roles. The next load unsubscribes a cached writer
     // before resuming with its new sandbox. Keep the QQ socket and sender list.
     for (const peer of this.peers.values()) {
       const { scope, targetId } = peer.target;
+      if (discussionChanged) this.automations.interrupt(peer.target, '机器人设置已更改');
       if (sessionRole(config, scope, targetId) === sessionRole(this.config, scope, targetId)) continue;
       peer.loaded = false;
       peer.preparedSkills = undefined;
@@ -364,12 +401,53 @@ export class QQBridge {
       { appId: this.config.appId, scope, targetId, threadId: peer.threadId, senderId, restricted: this.restricted(peer) } : undefined;
   }
 
+  private destinationAllowed(target: ReplyTarget): boolean {
+    const access = this.config.access;
+    if (target.scope === 'c2c') return access.c2cMode === 'open' || (access.c2cMode === 'allowlist' && access.c2cAllow.includes(target.targetId));
+    return access.groupMode === 'open' || access.groupMode === 'allowlist' && access.groupAllow.includes(target.targetId);
+  }
+
   private allowed(target: ReplyTarget, senderId: string): boolean {
     if (!senderId || !target.targetId || (target.scope === 'c2c' && target.targetId !== senderId)) return false;
     const access = this.config.access;
-    if (target.scope === 'c2c') return access.c2cMode === 'open' || (access.c2cMode === 'allowlist' && access.c2cAllow.includes(senderId));
-    const groupAllowed = access.groupMode === 'open' || (access.groupMode === 'allowlist' && access.groupAllow.includes(target.targetId));
-    return groupAllowed && (access.c2cMode === 'open' || access.c2cAllow.includes(senderId));
+    return this.destinationAllowed(target) && (target.scope === 'c2c' || access.c2cMode === 'open' || access.c2cAllow.includes(senderId));
+  }
+
+  automation(target: ReplyTarget, params: Record<string, unknown>) {
+    const peer = this.peers.get([this.config.appId, target.scope, target.targetId].join(':'));
+    if (params.appId !== this.config.appId || !peer) throw new Error('当前会话已变更，请刷新后重试。');
+    if (params.operation === 'create' || params.operation === 'discussion') this.save(peer);
+    return this.automations.manage(target, params);
+  }
+
+  manageQueue(target: ReplyTarget, params: Record<string, unknown>) {
+    const peer = this.peers.get([this.config.appId, target.scope, target.targetId].join(':'));
+    if (!peer || this.closing || params.appId !== this.config.appId) throw new Error('当前会话已变更，请刷新后重试。');
+    if (params.operation !== 'list') peer.queued -= peer.tasks.manage(params);
+    return { ...peer.tasks.view(), phase: this.taskStatus(peer)?.phase };
+  }
+
+  private cancelGeneration(peer: Peer) {
+    peer.generation++;
+    peer.queued -= peer.tasks.clear();
+  }
+
+  private async reviewGroup(peer: Peer, topics: string, signal: AbortSignal, contextId?: string) {
+    const preset = this.config.presets[peer.preset || this.config.preset];
+    const speakers = new Map<string, number>();
+    const lines = this.groupContext.recent(peer.target, 10, contextId).flatMap(entry => {
+      if (!entry.text || entry.excludeDiscussion || entry.files?.length || !entry.timestamp || Date.now() - entry.timestamp > 180000 ||
+          entry.role !== 'user' || entry.senderId === 'qqbot-local-ui' || !this.allowed(peer.target, entry.senderId) ||
+          !discussionText(entry.text)) return [];
+      if (!speakers.has(entry.senderId)) speakers.set(entry.senderId, speakers.size + 1);
+      return [{ speaker: speakers.get(entry.senderId)!, text: entry.text.slice(0, 360) }];
+    });
+    if (!lines.length) return null;
+    return discuss(this.client, {
+      cwd: this.storage.paths(peer.target).directory, model: peer.model || preset?.model || this.config.model,
+      modelProvider: peer.modelProvider || preset?.modelProvider || this.config.modelProvider,
+      role: peer.prompt ?? [this.config.groupPrompt, preset?.prompt].filter(Boolean).join('\n'), topics, lines,
+    }, signal);
   }
 
   private peer(target: ReplyTarget, lastActive = Date.now()): Peer {
@@ -391,7 +469,7 @@ export class QQBridge {
   }
 
   async handleMessage(message: IncomingMessage, local = false): Promise<void> {
-    if (this.closing) return;
+    if (this.closing || message.senderIsBot) return;
     if (local) return this.processMessage(message, true);
     return this.receipts.accept(message, () => this.processMessage(message, false));
   }
@@ -407,12 +485,20 @@ export class QQBridge {
     if (this.observedPeers.size > 100) this.observedPeers.delete(this.observedPeers.keys().next().value!);
     if (!allowed) return;
     if (!local) this.rememberMessage(message);
-    if (message.target.scope === 'group') this.rememberGroupMessage(message);
+    const original = message;
     // Keep the original QQ event in the archive. Strip only a verified leading
     // mention of this bot before interpreting commands or preparing model input.
     if (message.botMention && message.text.startsWith(message.botMention))
       message = { ...message, text: message.text.slice(message.botMention.length) };
     const answered = local ? this.broker.localText(message.target, message.text) : this.broker.text(message);
+    if (message.target.scope === 'group') {
+      const peer = this.peers.get(this.config.appId + ':group:' + message.target.targetId);
+      const waiting = Boolean(peer?.queued && message.shouldAnswer && !answered && !qqCommands.has(message.text.trim().split(/\s+/, 1)[0]!.toLowerCase()));
+      this.rememberGroupMessage(original, waiting);
+      message.contextId = original.contextId;
+      if (local || answered || message.shouldAnswer) this.automations.interrupt(message.target);
+      else this.automations.observe(message);
+    }
     if (answered || !message.shouldAnswer || message.text.trimStart().startsWith('/')) {
       const key = [this.config.appId, message.target.scope, message.target.targetId].join(':');
       this.peers.get(key)?.tasks.separate();
@@ -426,6 +512,9 @@ export class QQBridge {
       return;
     }
     const peer = this.peer(message.target);
+    const shortcut = !local && !message.attachments.length && !message.reference &&
+      (message.target.scope === 'c2c' || this.config.requireMention || message.botMention) && reminderShortcut(message.text);
+    if (shortcut) message = { ...message, text: shortcut };
     if (message.text.trim().startsWith('/')) {
       try { if (await this.command(peer, message, local)) return; }
       catch (error) {
@@ -435,43 +524,59 @@ export class QQBridge {
       }
     }
     if (!message.text.trim() && message.attachments.length === 0 && !message.reference) return;
-    const merge = !local && this.config.mergeQueuedText && this.config.messageHandling === 'queue';
-    if (merge && peer.tasks.append(message, peer.generation)) return peer.queue;
+    const generation = peer.generation;
+    const guidance = this.guidanceFor(peer, message.senderId);
+    const merge = !guidance && !local && this.config.mergeQueuedText;
+    const merged = merge && peer.tasks.append(message, generation);
+    if (merged) return merged;
     peer.tasks.separate();
+    let prepared: PreparedMessage | undefined;
+    if (guidance) {
+      if (guidance.pending >= this.config.maxQueue) {
+        await this.send(message.target, '待引导的消息过多，请稍后再试。');
+        return;
+      }
+      guidance.pending++;
+      try {
+        const turnId = await guidance.ready;
+        if (this.closing || generation !== peer.generation) return;
+        const active = peer.active;
+        if (turnId && active?.id === turnId && active.senderId === message.senderId && !active.desktop &&
+            !active.temporaryId && active.imageGeneration && peer.threadId && !active.ending && !active.cancelled) {
+          const work = (active.steerQueue || Promise.resolve()).then(() => this.steer(peer, active, message, generation));
+          active.steerQueue = work.then(() => {}, () => {});
+          const result = await work;
+          if (result.handled) {
+            if (generation === peer.generation && !this.closing) guidance.accepted++;
+            return;
+          }
+          prepared = result.prepared;
+        }
+      } catch (error) {
+        if (!this.closing && generation === peer.generation)
+          await this.reportTaskError(peer, message.target, error, peer.active?.imageGeneration?.muteText);
+        return;
+      } finally { guidance.pending--; peer.lastActive = Date.now(); }
+    }
+    if (this.closing || generation !== peer.generation) return;
     if (peer.queued >= this.config.maxQueue) {
       await this.send(message.target, '消息队列已满，请等待当前任务完成。');
       return;
     }
-    const generation = peer.generation;
-    let prepared: PreparedMessage | undefined;
-    const active = peer.active;
-    if (this.config.messageHandling === 'steer' && active?.id && !active.desktop && !active.temporaryId && active.imageGeneration && !active.ending &&
-      !active.cancelled && active.senderId === message.senderId && peer.threadId) {
-      peer.queued++;
-      const work = (active.steerQueue || Promise.resolve()).then(() => this.steer(peer, active, message, generation));
-      active.steerQueue = work.then(() => {}, () => {});
-      try {
-        const result = await work;
-        if (result.handled) return;
-        prepared = result.prepared;
-      } catch (error) {
-        await this.reportTaskError(peer, message.target, error, active.imageGeneration.muteText);
-        return;
-      } finally { peer.queued--; peer.lastActive = Date.now(); }
-    }
-    if (this.closing || generation !== peer.generation) return;
-    const { job, position } = peer.tasks.enqueue(message, generation, merge, peer.queued > 0);
-    peer.queued++;
-    peer.queue = peer.queue.then(async () => {
-      const latest = job.messages.at(-1)!;
-      const onLongTask = !local && this.config.taskFeedback ? () => this.longTaskNotice(peer, latest.target, generation) : undefined;
-      peer.tasks.start(job, onLongTask);
+    const { id, done, position, dispatch } = peer.tasks.enqueue(message, generation, merge, peer.queued > 0,
+      local && !prepared && !message.attachments.length && !message.reference, async batch => {
       if (this.closing || peer.generation !== generation) return;
+      const latest = batch.at(-1)!;
+      if (!local && this.config.taskFeedback) peer.tasks.remind(() => this.longTaskNotice(peer, latest.target, generation));
       peer.lastError = undefined;
       const settings = this.config.imageGeneration;
       const imageGeneration: TurnImageSettings = { ...settings, mode: peer.imageMode || settings.mode,
         autoSend: autoSendGeneratedImages(settings, this.config.sendFile.sendPresentedFiles) };
-      try { await this.run(peer, latest, imageGeneration, job.messages, prepared); }
+      try {
+        if (local && !prepared) latest.envelope = localMessagePrefix + latest.text;
+        if (latest.target.scope === 'group') this.groupContext.release(latest.target, batch);
+        await this.run(peer, latest, imageGeneration, batch, prepared);
+      }
       catch (error) {
         peer.tasks.finishing();
         await this.reportTaskError(peer, latest.target, error, imageGeneration.muteText);
@@ -480,9 +585,14 @@ export class QQBridge {
         // Attachment preparation can fail before run() starts a turn.
         if (peer.loaded && this.isNative(peer)) await this.releaseNative(peer);
       }
-    }).finally(() => { peer.tasks.finish(job); peer.queued--; peer.lastActive = Date.now(); });
-    if (position && !local && this.config.taskFeedback) this.notify(message.target, '已排队，当前第 ' + position + ' 位。可用 /bot-status 查看进度。');
-    await peer.queue;
+    });
+    peer.queued++;
+    if (dispatch) peer.queue = peer.queue.then(() => peer.tasks.drain(generation, () => {
+      peer.queued--; peer.lastActive = Date.now();
+    }));
+    if (position && !local && this.config.taskFeedback)
+      this.notify(message.target, '已排队，当前第 ' + position + ' 位。/bot-status 查看进度，/bot-cancel ' + id + ' 取消本项。');
+    await done;
   }
 
   private longTaskNotice(peer: Peer, target: ReplyTarget, generation: number): void {
@@ -508,6 +618,12 @@ export class QQBridge {
     }
   }
 
+  private guidanceFor(peer: Peer, senderId: string) {
+    const active = peer.active;
+    if (this.config.messageHandling !== 'steer' || active?.ending || active?.cancelled || active?.desktop || active?.temporaryId) return;
+    return peer.tasks.guidance(senderId, peer.generation);
+  }
+
   private async steer(peer: Peer, active: ActiveTurn, message: IncomingMessage, generation: number): Promise<{ handled: boolean; prepared?: PreparedMessage }> {
     if (this.closing || generation !== peer.generation) return { handled: true };
     if (peer.active !== active || active.ending || active.cancelled) return { handled: false };
@@ -526,15 +642,18 @@ export class QQBridge {
         /^(?:no active turn to steer|expected active turn id |cannot steer a )/i.test(error.response.message))) return { handled: false, prepared };
       throw error;
     }
+    if (message.target.scope === 'group') this.groupContext.release(message.target, [message]);
     submit?.();
     return { handled: true };
   }
 
-  private rememberGroupMessage(message: IncomingMessage): void {
+  private rememberGroupMessage(message: IncomingMessage, waiting = false): void {
     message.contextId ||= message.senderId === 'qqbot-local-ui' ? `local:${randomUUID()}` : `qq:${message.target.msgId || randomUUID()}`;
     this.groupContext.append(message.target, { id: message.contextId, role: 'user', senderId: message.senderId,
       senderName: message.senderName || (message.senderId === 'qqbot-local-ui' ? '本机' : message.senderId),
-      text: message.text, timestamp: message.sentAt || message.receivedAt || Date.now(),
+      text: waiting && message.senderId === 'qqbot-local-ui' ? '' : message.text,
+      queued: waiting || undefined, timestamp: message.sentAt || message.receivedAt || Date.now(),
+      excludeDiscussion: message.reference || message.botMention || message.shouldAnswer ? true : undefined,
       files: message.attachments.map((attachment) => ({ name: attachment.filename || attachment.content_type || '附件', contentType: attachment.content_type })) });
   }
 
@@ -669,7 +788,7 @@ export class QQBridge {
     }, true);
   }
 
-  submitLocal(scope: 'c2c' | 'group', peerId: string, text: string): void {
+  submitLocal(scope: 'c2c' | 'group', peerId: string, text: string) {
     const peer = this.peers.get(`${this.config.appId}:${scope}:${peerId}`);
     if (!peer) throw new Error('会话不存在，请先从 QQ 发送消息。');
     const pending = this.broker.list().filter((entry) => entry.target.scope === scope && entry.target.targetId === peerId);
@@ -677,10 +796,16 @@ export class QQBridge {
       if (this.broker.localText(peer.target, text)) return;
       throw new Error('请先回答此会话正在等待的问题或操作确认。');
     }
-    if (peer.queued >= this.config.maxQueue && !/^\/(stop|new|reset|clear)\b/i.test(text)) throw new Error('消息队列已满，请等待当前任务完成。');
+    const guidance = this.guidanceFor(peer, 'qqbot-local-ui');
+    if (!/^\/(stop|new|reset|clear)\b/i.test(text)) {
+      if (guidance && guidance.pending >= this.config.maxQueue) throw new Error('待引导的消息过多，请稍后再试。');
+      if (!guidance && peer.queued >= this.config.maxQueue) throw new Error('消息队列已满，请等待当前任务完成。');
+    }
+    const waiting = Boolean(peer.queued);
     void this.handleMessage({ target: { ...peer.target, replyUserId: undefined }, senderId: 'qqbot-local-ui', text,
       envelope: localMessagePrefix + text, attachments: [], shouldAnswer: true }, true)
       .catch((error) => this.logger.error(`本机会话请求失败：${error instanceof Error ? error.message : error}`));
+    return waiting;
   }
 
   liveConversation(scope: 'c2c' | 'group', peerId: string) {
@@ -1116,6 +1241,7 @@ export class QQBridge {
         ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
       peer.preparedSkills = undefined;
       active.id = result.turn.id;
+      if (!active.temporaryId) peer.tasks.turnStarted(result.turn.id);
       // The first turn makes the thread durable. Show it during long jobs without delaying delivery.
       if (peer.sidebarPending) sidebarSync = this.organizeNative(peer);
       if (!active.temporaryId) submitted?.();
@@ -1207,6 +1333,7 @@ export class QQBridge {
     active.activity.update(message, active.cancelled);
     if (message.method === 'turn/started') {
       active.id = params.turn.id;
+      if (!active.desktop && !active.temporaryId && active.imageGeneration) peer.tasks.turnStarted(params.turn.id);
       if (active.cancelled && !active.interruptSent) void this.interrupt(peer).catch(active.fail);
       return;
     }
@@ -1531,7 +1658,8 @@ export class QQBridge {
     this.closing = true;
     if (this.idleTimer) clearInterval(this.idleTimer);
     this.broker.close();
-    for (const peer of this.peers.values()) { clearTimeout(peer.syncTimer); peer.generation++; peer.waiting?.abort(); peer.active?.abort.abort(); peer.active?.fail(new Error('QQ bridge stopped')); }
+    for (const peer of this.peers.values()) { clearTimeout(peer.syncTimer); this.cancelGeneration(peer); peer.waiting?.abort(); peer.active?.abort.abort(); peer.active?.fail(new Error('QQ bridge stopped')); }
+    await this.automations.close();
     await Promise.all([...this.peers.values()].map((peer) => peer.queue));
     await Promise.allSettled([...this.visionJobs]);
     await Promise.allSettled([...this.attachmentJobs.values()]);
@@ -1541,6 +1669,7 @@ export class QQBridge {
 
   async manageSession(scope: 'c2c' | 'group', peerId: string, action: string, settings: Record<string, unknown> = {}): Promise<unknown> {
     const peer = this.peer({ scope, targetId: peerId });
+    this.automations.interrupt(peer.target);
     if (peer.pendingSync && (action === 'configure' || action === 'reset'))
       throw new Error('请先等待受限聊天同步完成再更改会话。');
     if (action === 'rename') {
@@ -1563,7 +1692,7 @@ export class QQBridge {
       }
       Object.assign(peer, patch); peer.loaded = false; this.save(peer);
     } else if (action === 'stop') {
-      peer.generation++; await this.interrupt(peer, '会话管理'); await peer.queue;
+      this.cancelGeneration(peer); await this.interrupt(peer, '会话管理'); await peer.queue;
     } else if (action === 'reset' || action === 'compact') {
       await this.beginContextOperation(peer, action);
     } else throw new Error(`未知会话操作：${action}`);
@@ -1571,6 +1700,7 @@ export class QQBridge {
   }
 
   startContextOperation(scope: 'c2c' | 'group', peerId: string, kind: 'reset' | 'compact'): void {
+    this.automations.interrupt({ scope, targetId: peerId });
     const work = this.beginContextOperation(this.peer({ scope, targetId: peerId }), kind);
     void work.catch(error => this.logger.warn(`上下文操作失败：${error instanceof Error ? error.message : error}`));
   }
@@ -1583,7 +1713,7 @@ export class QQBridge {
     peer.contextOperation = operation; peer.lastError = undefined;
     const previousQueue = peer.queue;
     peer.queued++;
-    if (kind === 'reset') peer.generation++;
+    if (kind === 'reset') this.cancelGeneration(peer);
     const report = async (text: string) => {
       if (notifyTarget && !this.closing) await this.send(notifyTarget, text).catch(error => this.logger.warn(String(error)));
     };
@@ -1649,6 +1779,21 @@ export class QQBridge {
       await this.send(message.target, commandMode === 'disabled' ? 'QQ 命令已关闭。' : '当前发送者没有 QQ 命令权限。');
       return true;
     }
+    if (command === '/bot-queue') {
+      const rows = peer.tasks.positions(message.senderId);
+      await this.send(message.target, rows.length ? '你的排队消息\n' + rows.join('\n') + '\n发送 /bot-cancel 编号 取消对应项。' : '你在当前会话没有排队消息。');
+      return true;
+    }
+    if (command === '/bot-cancel') {
+      const id = rest.join(' ').toLowerCase();
+      if (!/^[a-f0-9]{8}$/.test(id)) {
+        await this.send(message.target, '请用 /bot-queue 查看自己的排队编号，再发送 /bot-cancel 编号。');
+        return true;
+      }
+      peer.queued -= peer.tasks.manage({ operation: 'cancel', id }, message.senderId);
+      await this.send(message.target, '已取消排队项 ' + id + '，当前任务继续执行。');
+      return true;
+    }
     const owner = this.replyOwner(peer, message.senderId);
     if (command === '/bot-retry') {
       if (!owner || !this.pendingReplies.read(owner)) {
@@ -1676,7 +1821,7 @@ export class QQBridge {
         return true;
       }
       if (command === '/bot-help') {
-        await this.send(message.target, '受限会话可直接聊天，或用 /bot-status 查看任务、/bot-retry 补发未送达的文字、/bot-ping 检查连接、/bot-me 查看身份、/bot-version 查看版本。');
+        await this.send(message.target, '受限会话可直接聊天，或用 /bot-status 查看任务、/bot-queue 查看自己的排队消息、/bot-cancel 编号 取消自己的排队项、/bot-retry 补发未送达的文字、/bot-ping 检查连接、/bot-me 查看身份、/bot-version 查看版本。');
         return true;
       }
       if (!['/bot-me', '/bot-ping', '/bot-version', '/answer'].includes(command)) {
@@ -1684,11 +1829,18 @@ export class QQBridge {
         return true;
       }
     }
+    if (scheduleCommands.includes(command)) {
+      if (command === '/remind' || command === '/schedule') this.save(peer);
+      const reply = this.automations.command(message.target, local ? undefined : message.senderId, command,
+        message.text.trim().slice(raw.length).trim());
+      await this.send(message.target, reply);
+      return true;
+    }
     const arg = rest.join(' ');
     if (['/new', '/reset', '/clear'].includes(command)) {
       await this.beginContextOperation(peer, 'reset', message.target);
     } else if (command === '/stop') {
-      peer.generation++;
+      this.cancelGeneration(peer);
       const running = Boolean(peer.active || peer.waiting);
       const relayed = peer.active?.desktop;
       await this.interrupt(peer, local ? '本机 /stop' : 'QQ /stop');
@@ -1749,7 +1901,7 @@ export class QQBridge {
     }
     else if (command === '/bot-version') await this.send(message.target, `QQ Bot ${pluginVersion}`);
     else if (command === '/bot-me') await this.send(message.target, `你的 OpenID：${message.senderId || '无法取得'}${message.target.scope === 'group' ? `\n本群 OpenID：${message.target.targetId}` : ''}`);
-    else if (command === '/bot-help') await this.send(message.target, '以下指令可用于已获准访问的私聊与群聊：\n/new 新会话\n/compact 压缩历史\n/unarchive 恢复已归档会话，也可用 /restore\n/model 查看或切换模型\n/preset 查看或切换预设\n/effort 查看或切换推理强度\n/stop 中止任务\n/bot-me 查看你的 OpenID 与群 OpenID\n/bot-status 会话状态\n/bot-retry 补发自己未送达的文字回复\n/bot-ping 连通检查\n/bot-version 版本\n/answer 请求编号 答案\n模型、预设和操作确认均遵循当前访问范围；白名单模式仅限名单内用户。');
+    else if (command === '/bot-help') await this.send(message.target, '以下指令可用于已获准访问的私聊与群聊：\n/new 新会话\n/compact 压缩历史\n/unarchive 恢复已归档会话，也可用 /restore\n/model 查看或切换模型\n/preset 查看或切换预设\n/effort 查看或切换推理强度\n/stop 中止任务并取消排队\n/bot-me 查看你的 OpenID 与群 OpenID\n/bot-status 会话状态\n/bot-queue 查看自己的排队消息\n/bot-cancel 编号 取消自己的排队项\n/bot-retry 补发自己未送达的文字回复\n/bot-ping 连通检查\n/bot-version 版本\n/answer 请求编号 答案\n' + scheduleHelp + '\n模型、预设和操作确认均遵循当前访问范围；白名单模式仅限名单内用户。');
     else if (command === '/answer') { await this.send(message.target, '未找到匹配的待答请求，或当前用户不是本轮发起者。'); }
     return true;
   }

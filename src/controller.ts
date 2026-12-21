@@ -492,6 +492,14 @@ export class BotController {
       }
       case 'session':
         if ((params.scope !== 'c2c' && params.scope !== 'group') || typeof params.target_id !== 'string' || !params.target_id) throw new Error('需要有效的会话目标。');
+        if (params.action === 'queue') {
+          if (!this.bridge) throw new Error('请先启动 QQ 连接。');
+          return this.bridge.manageQueue({ scope: params.scope, targetId: params.target_id }, params);
+        }
+        if (params.action === 'automation') {
+          if (!this.bridge) throw new Error('请先启动 QQ 连接。');
+          return this.bridge.automation({ scope: params.scope, targetId: params.target_id }, params);
+        }
         if (params.action === 'groupMembers') {
           if (!this.bridge || !this.connected) throw new Error('QQ 连接尚未启动。');
           return this.bridge.groupMembers({ scope: params.scope, targetId: params.target_id }, typeof params.cursor === 'string' ? params.cursor : undefined);
@@ -535,8 +543,8 @@ export class BotController {
         if (params.action === 'chat') {
           if (!this.bridge || !this.connected) throw new Error('请先启动 QQ 连接。');
           if (typeof params.text !== 'string' || !params.text.trim()) throw new Error('请输入消息。');
-          this.bridge.submitLocal(params.scope, params.target_id, params.text.trim());
-          return { accepted: true, ...this.status() };
+          const waiting = this.bridge.submitLocal(params.scope, params.target_id, params.text.trim());
+          return { accepted: true, waiting, ...this.status() };
         }
         return this.session(params.scope, params.target_id, params.action, params.settings);
       default: throw new Error(`未知设置操作：${action}`);

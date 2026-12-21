@@ -1,5 +1,10 @@
 // Small, same-weight outline icons for the embedded and standalone surfaces.
 const paths = {
+  queue: 'M8 6h13M8 12h13M8 18h9M3 6h.6M3 12h.6M3 18h.6',
+  first: 'M5 4h14M12 20V8m-5 5 5-5 5 5',
+  up: 'M12 20V5m-6 6 6-6 6 6',
+  lower: 'M12 4v15m-6-6 6 6 6-6',
+  clock: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3.5 2',
   close: 'M6 6l12 12M6 18 18 6',
   context: 'M20 12a8 8 0 1 1-8-8M15 4.6A8.1 8.1 0 0 1 19.4 9M12 8v4l3 1.8',
   terminal: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm2 5 3 3-3 3m6 0h4',
