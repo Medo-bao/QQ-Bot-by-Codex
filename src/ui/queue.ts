@@ -1,5 +1,6 @@
 import type { QueueItem, QueueView } from '../task-queue.ts';
 import { icon, type Icon } from './icons.ts';
+import { cancelDismiss, dismissAfter } from './feedback.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const hint = '仅管理当前会话的等待项，正在执行的任务不受影响。';
@@ -30,6 +31,7 @@ export function bindQueue(api: (action: string, params: object) => Promise<Queue
   let editing: string | undefined;
 
   function note(text = hint, error = false) {
+    cancelDismiss(feedback);
     feedback.textContent = text;
     feedback.classList.toggle('queue-error', error);
     confirm.hidden = true;
@@ -130,6 +132,7 @@ export function bindQueue(api: (action: string, params: object) => Promise<Queue
       draw(next);
       note(operation === 'cancel' ? '已取消排队。' : operation === 'clear' ? '已清空等待项。' :
         operation === 'edit' ? '消息已更新。' : operation === 'list' ? hint : '已调整执行顺序。');
+      if (operation !== 'list') dismissAfter(feedback, 3500, () => note());
       if (id) Array.from(list.children).find(row => (row as HTMLElement).dataset.id === id)?.scrollIntoView({ block: 'nearest' });
       if (operation !== 'list') void refresh();
     } catch (error) {

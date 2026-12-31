@@ -6,7 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as zlib from 'node:zlib';
 import { EnvHttpProxyAgent, request, type Dispatcher } from 'undici';
-import { maxRequestBytes, reduceHistoryMedia } from './history-media.ts';
+import { maxWireBytes, reduceHistoryMedia } from './history-media.ts';
 import { failedBeforeConnect, ModelNetworkHealth, transportCodes } from './network-health.ts';
 import type { Logger } from './types.ts';
 
@@ -30,14 +30,28 @@ export function usesDefaultChatGPT(home: string, args: string[]): boolean {
   } catch { return false; }
 }
 
-async function prepare(input: IncomingMessage) {
+async function prepare(input: IncomingMessage, logger: Logger, signal: AbortSignal) {
   const length = Number(input.headers['content-length']);
   const encoding = input.headers['content-encoding'];
-  // Unknown-length uploads and other encodings go through without buffering.
-  if (!Number.isFinite(length) || length > maxRequestBytes || (encoding && encoding !== 'zstd' && encoding !== 'identity')) return;
-  const chunks: Buffer[] = [];
-  for await (const chunk of input) chunks.push(chunk);
-  return { ...await reduceHistoryMedia(Buffer.concat(chunks, length), encoding), before: length };
+  // Keep streaming unknown-length uploads and future encodings untouched.
+  if (!Number.isSafeInteger(length) || length < 0 || length > maxWireBytes ||
+      (encoding && encoding !== 'zstd' && encoding !== 'identity')) {
+    logger.warn('模型请求未精简历史媒体，按原样转发：' +
+      (!Number.isSafeInteger(length) || length < 0 ? '未提供有效长度' : length > maxWireBytes ? '传输体积超限' : '不支持的编码'));
+    return;
+  }
+  const body = Buffer.allocUnsafe(length);
+  let offset = 0;
+  for await (const chunk of input) {
+    signal.throwIfAborted();
+    if (offset + chunk.length > length) throw new Error('模型请求长度不符');
+    offset += chunk.copy(body, offset);
+  }
+  if (offset !== length) throw new Error('模型请求未接收完整');
+  const started = Date.now();
+  const result = await reduceHistoryMedia(body, encoding, signal);
+  if ('skipped' in result) logger.warn('模型请求未精简历史媒体，按原样转发：' + result.skipped + '（' + length + ' 字节）');
+  return { ...result, before: length, elapsed: Date.now() - started };
 }
 
 /** Private to one HTTP provider process. Authentication and request replay remain owned by Codex. */
@@ -58,7 +72,8 @@ export async function openResponsesTransport(logger: Logger, dispatcher?: Dispat
     const cancellation = new AbortController();
     output.on('close', () => { if (!output.writableFinished) cancellation.abort(); });
     try {
-      const prepared = path === '/responses' ? await prepare(input) : undefined;
+      const prepared = path === '/responses' ? await prepare(input, logger, cancellation.signal) : undefined;
+      if (cancellation.signal.aborted) return;
       const headers = endToEnd(input.headers);
       if (!prepared && input.headers['content-length']) headers['content-length'] = input.headers['content-length'];
       const started = Date.now();
@@ -69,7 +84,7 @@ export async function openResponsesTransport(logger: Logger, dispatcher?: Dispat
       });
       let attempt = started;
       const response = await connect().catch(async error => {
-        const codes = transportCodes(error);
+        const codes = transportCodes(error, proxy);
         if (cancellation.signal.aborted || !network.allowRetry(path, codes, Boolean(prepared))) throw error;
         network.failure(path, codes[0]!, logger);
         await delay(350, undefined, { signal: cancellation.signal });
@@ -78,9 +93,12 @@ export async function openResponsesTransport(logger: Logger, dispatcher?: Dispat
       });
       if (prepared?.removed) {
         logger.info('模型请求精简历史媒体 ' + prepared.removed + ' 项，' + prepared.before + ' → ' +
-          prepared.body.length + ' 字节，等待响应头 ' + (Date.now() - started) + ' ms，HTTP ' + response.statusCode);
+          prepared.body.length + ' 字节，本机精简 ' + prepared.elapsed + ' ms，等待响应头 ' + (Date.now() - started) + ' ms，HTTP ' + response.statusCode);
       }
-      if (response.statusCode >= 400) network.failure(path, 'HTTP ' + response.statusCode, logger);
+      if (response.statusCode >= 400) {
+        const retryAfter = response.headers['retry-after'];
+        network.failure(path, 'HTTP ' + response.statusCode, logger, typeof retryAfter === 'string' ? retryAfter : undefined);
+      }
       // pipeline destroys the outgoing socket on a broken upstream stream. Observe it before close aborts the request.
       response.body.once('error', error => {
         if (!cancellation.signal.aborted && response.statusCode < 400) network.failure(path, transportCodes(error)[0] || 'STREAM', logger);
@@ -92,7 +110,7 @@ export async function openResponsesTransport(logger: Logger, dispatcher?: Dispat
     } catch (error) {
       if (cancellation.signal.aborted) return;
       if (output.headersSent) { output.destroy(); return; }
-      const codes = transportCodes(error);
+      const codes = transportCodes(error, proxy);
       network.failure(path, codes[0] || 'NETWORK', logger);
       // On the private Codex-to-relay hop, 400 signals a terminal rejection.
       // Codex retries even 424 at the stream layer, and 502 at two layers.

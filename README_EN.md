@@ -6,7 +6,7 @@ Send a task from QQ on your phone and let Codex work on your computer. Get repli
 
 ![The plugin shows private and group chats on the left. A website review on the right includes elapsed time, two steps and a checklist attachment.](assets/readme/conversation.png)
 
-*Screenshots use sample chats and projects. The interface is in Chinese.* · [0.1.3 changelog](CHANGELOG_EN.md) · [Releases](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases) · [MIT license](LICENSE)
+*Screenshots use sample chats and projects. The interface is in Chinese.* · [0.1.4 changelog](CHANGELOG_EN.md) · [Releases](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases) · [MIT license](LICENSE)
 
 Each private chat and group has its own Codex context. Ordinary conversations stay in the plugin. To work in a specific desktop project, use [Project conversations](#project-conversations). The plugin can use your existing Codex sign-in. DSH is optional.
 
@@ -64,7 +64,7 @@ codex plugin list
 <details>
 <summary>Build a portable ZIP for another computer</summary>
 
-After installing the source dependencies, run `npm.cmd run package:portable` to create `release/qqbot-local-0.1.3.zip`. On the other computer, extract the entire ZIP and run `.\scripts\install.ps1`. This skips npm dependency installation. Node.js and Codex are still required.
+After installing the source dependencies, run `npm.cmd run package:portable` to create `release/qqbot-local-0.1.4.zip`. On the other computer, extract the entire ZIP and run `.\scripts\install.ps1`. This skips npm dependency installation. Node.js and Codex are still required.
 
 Transfer only the generated ZIP. Keep each machine’s plugin cache, credentials, sign-in data and thread mappings private. The installer pins the target machine’s Node.js path in the installed copy.
 

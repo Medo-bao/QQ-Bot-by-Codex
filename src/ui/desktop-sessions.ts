@@ -1,4 +1,5 @@
 import { renderMarkdown } from './markdown.ts';
+import { cancelDismiss, dismissAfter } from './feedback.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -42,6 +43,7 @@ export function bindDesktopSessions({ api, sessionFor, sessionTitle }: DesktopOp
     const draft = desktopDrafts.get(draftKey);
     prompt.value = draft?.prompt || '';
     title.value = draft?.title || '';
+    cancelDismiss(status);
     status.textContent = '';
     updateDesktopSend();
   }
@@ -275,6 +277,7 @@ export function bindDesktopSessions({ api, sessionFor, sessionTitle }: DesktopOp
     for (const id of controls) $<HTMLInputElement | HTMLButtonElement>(id).disabled = true;
     updateDesktopSend();
     errorBox.textContent = '';
+    cancelDismiss(status);
     status.textContent = creating ? '正在创建本机会话…' : '正在提交任务…';
     try {
       const job = await desktopApi({ ...destination, prompt: prompt.value.trim(), notify_qq: $<HTMLInputElement>('desktopNotify').checked });
@@ -288,7 +291,10 @@ export function bindDesktopSessions({ api, sessionFor, sessionTitle }: DesktopOp
         open.textContent = '打开新会话';
         open.href = `codex://threads/${encodeURIComponent(job.threadId)}`;
         status.append(open);
-      } else status.textContent = job.status === 'queued' ? '已加入队列，目标空闲后派发。' : '任务已派发，可在下方查看进度。';
+      } else {
+        status.textContent = job.status === 'queued' ? '已加入队列，目标空闲后派发。' : '任务已派发，可在下方查看进度。';
+        dismissAfter(status, 3500, () => { status.textContent = ''; });
+      }
       await refreshDesktopJobs();
     } catch (error) {
       errorBox.textContent = error instanceof Error ? error.message : String(error);

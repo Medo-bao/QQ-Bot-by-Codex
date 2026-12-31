@@ -11,7 +11,7 @@ interface Actions {
   sessionTitle(session: any): string;
   sessionIdentity(session: any): string;
   renderContextOperation(session: any): void;
-  contextAction(session: any, action: string): Promise<void>;
+  contextAction(session: any, action: 'reset' | 'compact'): Promise<void>;
   save(session: any, settings: Record<string, unknown>): Promise<any>;
 }
 

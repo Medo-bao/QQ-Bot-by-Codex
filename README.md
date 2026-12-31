@@ -6,7 +6,7 @@
 
 ![插件会话示例。左侧按私聊和群聊切换，右侧查看首页检查结果、执行用时和清单附件。](assets/readme/conversation.png)
 
-*界面示例使用虚构的会话和项目。*　[0.1.3 更新日志](CHANGELOG.md) · [历史版本](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases) · [MIT 许可](LICENSE)
+*界面示例使用虚构的会话和项目。*　[0.1.4 更新日志](CHANGELOG.md) · [历史版本](https://github.com/Medo-bao/QQ-Bot-by-Codex/releases) · [MIT 许可](LICENSE)
 
 每个私聊、群聊都有独立的 Codex 上下文。普通问答留在插件里，指定项目的任务可以通过[项目会话](#项目会话)发到 Codex 桌面端。插件可沿用本机 Codex 登录，无需安装 DSH。
 
@@ -64,7 +64,7 @@ codex plugin list
 <details>
 <summary>给另一台电脑制作免构建安装包</summary>
 
-在已装好源码依赖的电脑运行 `npm.cmd run package:portable`，会生成 `release/qqbot-local-0.1.3.zip`。在目标电脑完整解压后运行 `.\scripts\install.ps1`，无需再安装 npm 依赖。目标电脑仍需 Node.js 和 Codex。
+在已装好源码依赖的电脑运行 `npm.cmd run package:portable`，会生成 `release/qqbot-local-0.1.4.zip`。在目标电脑完整解压后运行 `.\scripts\install.ps1`，无需再安装 npm 依赖。目标电脑仍需 Node.js 和 Codex。
 
 只传递生成的 ZIP。插件缓存、登录信息、机器人凭据和会话映射都留在各自的电脑上。安装脚本只在安装副本中记录目标电脑的 Node.js 路径。
 

@@ -1,5 +1,6 @@
 import { efforts } from './settings-fields.ts';
 import { icon } from './icons.ts';
+import { cancelDismiss, dismissAfter } from './feedback.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const modelName = (id: string) => id.replace(/^gpt-/i, 'GPT-');
@@ -18,6 +19,31 @@ interface PanelActions {
   modelList: () => Promise<string[]>;
   updateModel: (model: string, effort: string) => Promise<void>;
   modelDefaults: () => { model?: string; effort?: string };
+}
+
+function closeMenus(): void {
+  for (const menu of document.querySelectorAll<HTMLElement>('#sessions .composer-menu:not([hidden])')) {
+    cancelDismiss(menu);
+    menu.hidden = true;
+    $('sessions').querySelector(`[aria-controls="${menu.id}"]`)?.setAttribute('aria-expanded', 'false');
+  }
+}
+
+// Bind once for all chats, including clicks on non-focusable areas outside the panel.
+export function bindChatMenuDismissal(): void {
+  const outside = (event: Event) => {
+    if (!(event.target as Element).closest('.composer-menu,#chatModel,#chatPlus,#chatContextUsage')) closeMenus();
+  };
+  document.addEventListener('pointerdown', outside, true);
+  document.addEventListener('focusin', outside);
+  window.addEventListener('blur', closeMenus);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !event.isComposing && document.querySelector('#sessions .composer-menu:not([hidden])')) {
+      event.preventDefault();
+      closeMenus();
+      $('chatInput').focus();
+    }
+  });
 }
 
 export function mountChatPanel(key: string, draft: string, actions: PanelActions): void {
@@ -105,16 +131,9 @@ export function mountChatPanel(key: string, draft: string, actions: PanelActions
   const effortChoice = $<HTMLSelectElement>('quickEffort');
   const note = $('modelNote');
   const apply = $<HTMLButtonElement>('applyModel');
-  const buttons = [plus, model, usage];
+  const usageMenu = $('usageMenu');
   let selected = 0;
 
-  function closeMenus(): void {
-    for (const button of buttons) {
-      button.setAttribute('aria-expanded', 'false');
-      $(button.getAttribute('aria-controls')!).hidden = true;
-    }
-    shortcuts.hidden = true;
-  }
   function toggleMenu(button: HTMLElement): boolean {
     const opening = button.getAttribute('aria-expanded') !== 'true';
     closeMenus();
@@ -140,22 +159,20 @@ export function mountChatPanel(key: string, draft: string, actions: PanelActions
     $<HTMLButtonElement>('pickCommand').disabled = Boolean(input.value.trim());
     if (toggleMenu(plus)) $('chatMenu').querySelector<HTMLButtonElement>('button:enabled')?.focus();
   };
-  usage.onclick = () => { toggleMenu(usage); };
+  const dismissUsage = () => {
+    if (usageMenu.hidden) return;
+    dismissAfter(usageMenu, 5000, () => {
+      if (!usageMenu.isConnected || usageMenu.matches(':focus-within')) return;
+      usageMenu.hidden = true;
+      usage.setAttribute('aria-expanded', 'false');
+    });
+  };
+  usage.onclick = () => { if (toggleMenu(usage)) dismissUsage(); };
+  usageMenu.onpointerenter = event => { if (event.pointerType === 'mouse') cancelDismiss(usageMenu); };
+  usageMenu.onpointerleave = dismissUsage;
+  usageMenu.addEventListener('focusout', dismissUsage);
   panel.querySelectorAll<HTMLButtonElement>('[data-menu-action]').forEach(btn => {
     btn.onclick = () => { closeMenus(); $(btn.dataset.menuAction!).click(); };
-  });
-  // The panel owns the listeners so switching chats cannot accumulate document handlers.
-  panel.addEventListener('focusout', e => {
-    if (!panel.isConnected || !e.relatedTarget) return;
-    if (!(e.relatedTarget as HTMLElement).closest('.composer-menu,#chatModel,#chatPlus,#chatContextUsage,#chatInput')) closeMenus();
-  });
-  panel.addEventListener('pointerdown', e => {
-    if (!(e.target as HTMLElement).closest('.composer-menu,#chatModel,#chatPlus,#chatContextUsage')) closeMenus();
-  });
-  panel.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !e.isComposing && panel.querySelector('.composer-menu:not([hidden])')) {
-      e.preventDefault(); closeMenus(); input.focus();
-    }
   });
   model.onclick = async () => {
     if (!toggleMenu(model)) return;

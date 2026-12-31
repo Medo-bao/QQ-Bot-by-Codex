@@ -1,7 +1,7 @@
 import { field, get, set, labels, type Field } from './settings-fields.ts';
 import { bindSessionSettings } from './session-settings.ts';
 import { qqCommands } from '../qq-commands.ts';
-import { mountChatPanel, sizeComposer, updateChatTools, updateSend } from './chat-panel.ts';
+import { bindChatMenuDismissal, mountChatPanel, sizeComposer, updateChatTools, updateSend } from './chat-panel.ts';
 import { icon, type Icon } from './icons.ts';
 import { renderTaskProgress } from './task-progress.ts';
 import { roleTitle } from './access-policy.ts';
@@ -15,7 +15,8 @@ import { bindQueue } from './queue.ts';
 import { bindChatHistory, sessionKey } from './chat-history.ts';
 import { renderBindingQr } from './binding-qr.ts';
 import { bindLiveUi, hasLiveSettingsChanges, refreshLiveUi } from './live.ts';
-import { showFeedback, showModuleBadge, type FeedbackTone } from './feedback.ts';
+import { cancelDismiss, contextNoticeRemaining, dismissAfter, renderContextNotice, showFeedback, showModuleBadge, type FeedbackTone } from './feedback.ts';
+import type { ContextOperation } from '../bridge.ts';
 import { permissionPicker, closePermissionMenus } from './permissions.ts';
 import { bindDirectMentions } from './direct-mentions.ts';
 import type { FileSendMode } from '../types.ts';
@@ -56,7 +57,7 @@ const directMessageDrafts = new Map<string, string>();
 type DirectFile = { file: File; sendAs: FileSendMode; preview?: string; path?: string; status?: string };
 const directFileDrafts = new Map<string, DirectFile[]>();
 let directSending = false;
-const contextRequests = new Map<string, any>();
+const contextRequests = new Map<string, ContextOperation>();
 const fields: Record<string, Field[]> = {
   connectionFields: [{ path: 'cwd', label: '工作目录', wide: true, help: 'Codex 执行任务与保存交付文件的位置。' }],
   permissionOwner: [
@@ -157,7 +158,10 @@ const fields: Record<string, Field[]> = {
   ],
   limitFields: [
     { path: 'sessionIdleTimeout', label: '空闲会话回收（毫秒）', kind: 'number', min: 0, help: '填 0 可关闭闲置回收，默认 30 分钟。' },
-    { path: 'processingTimeoutMs', label: '单次任务超时（毫秒）', kind: 'number' },
+    { path: 'processingTimeoutMs', label: '单次任务超时（毫秒）', kind: 'number', min: 1000,
+      help: '默认 30 分钟。Codex 接收同一人的新引导后重新计时，其他人的排队消息不影响计时。' },
+    { path: 'longTaskGrace', label: '为仍有进展的任务延时一次', kind: 'boolean', wide: true,
+      help: '到期前有工具执行成功且无人排队时，可延长原时限的三分之一，最多 10 分钟。关闭后按原时限中止。' },
     { path: 'askTimeoutMs', label: '问题与审批等待时间（毫秒）', kind: 'number' },
     { path: 'maxQueue', label: '会话任务上限（含执行中）', kind: 'number' },
     { path: 'debug', label: '记录调试日志', kind: 'boolean', wide: true },
@@ -294,7 +298,7 @@ function updateHeader(): void {
 function showDetail(tab?: string): void {
   const wasSessionOpen = document.body.dataset.sessionOpen === 'true';
   // Success belongs to the previous page. Keep actionable failures visible.
-  if (!exited && $('feedback').dataset.feedback === 'success') showFeedback($('feedback'), '');
+  if (!exited && $('feedback').dataset.feedback === 'success') pageFeedback('');
   document.querySelectorAll<HTMLElement>('.tab').forEach((section) => { section.hidden = section.id !== `tab-${tab}`; });
   $('emptyDetail').hidden = Boolean(tab);
   $('detailContent').hidden = !tab;
@@ -459,23 +463,37 @@ function renderPresets(): void {
 
 function empty(container: HTMLElement, text: string): void { const element = document.createElement('div'); element.className = 'empty'; element.textContent = text; container.append(element); }
 
+function pageFeedback(text: string, tone: FeedbackTone = 'success'): void {
+  const element = $('feedback');
+  cancelDismiss(element);
+  showFeedback(element, text, tone);
+  if (text && tone === 'success') dismissAfter(element, 3500, () => showFeedback(element, ''));
+}
+
+function pageError(text: string, transient = false): void {
+  const element = $('error');
+  cancelDismiss(element);
+  element.textContent = text;
+  if (transient) dismissAfter(element, 10000, () => { element.textContent = connectionError || ''; });
+}
+
 async function action(name: string, payload: any = {}, success?: string): Promise<any> {
   if (busy) return;
   busy = true;
   pendingAction = name;
   const labels = connectionActions[name as keyof typeof connectionActions];
-  $('error').textContent = '';
-  showFeedback($('feedback'), labels?.[1] || '', 'pending');
+  pageError('');
+  pageFeedback(labels?.[1] || '', 'pending');
   updateHeader();
   try {
     const result = await api(name, payload);
-    showFeedback($('feedback'), name === 'start' && result.reconnecting ? '' : success || labels?.[2] || '', 'success');
+    pageFeedback(name === 'start' && result.reconnecting ? '' : success || labels?.[2] || '');
     if (name === 'shutdown') exited = true;
     else { exited = false; await refresh(); }
     return result;
   } catch (error) {
-    showFeedback($('feedback'), '');
-    $('error').textContent = error instanceof Error ? error.message : String(error);
+    pageFeedback('');
+    pageError(error instanceof Error ? error.message : String(error), true);
   } finally { busy = false; pendingAction = ''; updateHeader(); }
 }
 
@@ -630,7 +648,7 @@ function renderChat(session: any): void {
     : images.imageOnly ? '文字和文件说明会同步到 QQ。纯图片回复的配文留在这里。'
     : '与 QQ 共用会话，AI 回复会同步到 QQ。';
 
-  const operation = contextRequests.get(key) || session.contextOperation;
+  const operation = currentContextOperation(session);
   const progress = operation?.status === 'running' ? operation.kind === 'compact' ? '正在压缩历史' : '正在重置上下文' : undefined;
   const taskStatus = progress || (awaitingReply(session) ? '等待回答' : session.task?.phase ||
     (session.readingReply ? '正在生成回复语音' : session.busy ? '回复中' : session.queued ? '正在准备会话' : ''));
@@ -663,7 +681,7 @@ async function submitChat(session: any, answer?: string): Promise<void> {
   try {
     const result = await api('session', { scope: session.scope, target_id: session.peerId, action: 'chat', text });
     if (!record.pending.length && qqCommands.has(text.split(/\s+/, 1)[0]!.toLowerCase())) {
-      if (selectedSession === key) showFeedback($('feedback'), '命令已提交，回复将发往 QQ。', 'success');
+      if (selectedSession === key) pageFeedback('命令已提交，回复将发往 QQ。');
     } else if (!record.pending.length && !result.waiting) record.optimistic.push({ id: `local-pending-${Date.now()}`, role: 'user', source: 'local', text, knownUserIds });
     if (!answer && record.draftRevision === submittedRevision) {
       record.draft = '';
@@ -788,19 +806,22 @@ function renderContextUsage(session: any): void {
   bar.value = Math.min(100, Math.max(0, percent || 0));
 }
 
+function currentContextOperation(session: any): ContextOperation | undefined {
+  const key = sessionKey(session);
+  const local = contextRequests.get(key);
+  const remote: ContextOperation | undefined = session.contextOperation;
+  if (local?.status === 'failed' && (contextNoticeRemaining(local) <= 0 || remote?.status === 'running' ||
+    remote && remote.startedAt >= local.startedAt)) contextRequests.delete(key);
+  return contextRequests.get(key) ?? remote;
+}
+
 function renderContextOperation(session: any): void {
-  const key = sessionKey(session); const operation = contextRequests.get(key) || session.contextOperation;
+  const key = sessionKey(session);
+  const operation = currentContextOperation(session);
   const running = operation?.status === 'running';
-  const elapsed = running ? ` · 已进行 ${Math.floor(Math.max(0, Date.now() - operation.startedAt) / 1000)} 秒` : '';
-  const render = (element: HTMLElement | null) => {
-    if (!element) return;
-    element.hidden = !operation; element.dataset.status = operation?.status || '';
-    element.textContent = operation ? operation.message + elapsed : '';
-    element.setAttribute('aria-busy', String(Boolean(running)));
-  };
-  if ($('sessions').firstElementChild?.getAttribute('data-session') === key) render($('chatContextOperation'));
+  if ($('sessions').firstElementChild?.getAttribute('data-session') === key) renderContextNotice($('chatContextOperation'), operation);
   if ($<HTMLDialogElement>('sessionSettingsDialog').open && $('sessionSettingsDialog').dataset.session === key) {
-    render($('contextOperationStatus'));
+    renderContextNotice($('contextOperationStatus'), operation);
     $<HTMLButtonElement>('compactContext').disabled = Boolean(running || session.busy || session.queued || !state.connected);
     $<HTMLButtonElement>('resetContext').disabled = Boolean(running || !state.connected);
     $<HTMLButtonElement>('compactContext').textContent = running && operation.kind === 'compact' ? '正在压缩…' : '压缩历史';
@@ -808,10 +829,11 @@ function renderContextOperation(session: any): void {
   }
 }
 
-async function contextAction(session: any, kind: string): Promise<void> {
+async function contextAction(session: any, kind: ContextOperation['kind']): Promise<void> {
   const key = sessionKey(session);
-  if ((contextRequests.get(key) || session.contextOperation)?.status === 'running') return;
-  contextRequests.set(key, { kind, status: 'running', startedAt: Date.now(), message: kind === 'reset' ? '正在重置上下文…' : '正在提交压缩请求…' });
+  if (currentContextOperation(session)?.status === 'running') return;
+  const startedAt = Date.now();
+  contextRequests.set(key, { kind, status: 'running', startedAt, message: kind === 'reset' ? '正在重置上下文…' : '正在提交压缩请求…' });
   renderContextOperation(session);
   const pending = new Set(chatRecord(key).optimistic.map(item => item.id));
   try {
@@ -822,8 +844,9 @@ async function contextAction(session: any, kind: string): Promise<void> {
     const current = state.sessions.find((item: any) => sessionKey(item) === key);
     if (current) renderContextOperation(current);
   } catch (error) {
-    contextRequests.set(key, { kind, status: 'failed', message: `${kind === 'reset' ? '重置上下文' : '压缩历史'}失败：${error instanceof Error ? error.message : error}` });
-    renderContextOperation(session);
+    contextRequests.set(key, { kind, status: 'failed', startedAt, finishedAt: Date.now(),
+      message: `${kind === 'reset' ? '重置上下文' : '压缩历史'}失败：${error instanceof Error ? error.message : error}` });
+    renderContextOperation(state.sessions.find((item: any) => sessionKey(item) === key) || session);
   }
 }
 
@@ -877,8 +900,8 @@ async function readStatus(discardAt?: number, knownRevision = ''): Promise<boole
     }
     const phase = renderConnection(state);
     $('qqSymbol').dataset.ready = String(Boolean(state.connected));
-    if (state.error) $('error').textContent = state.error;
-    else if (connectionError && $('error').textContent === connectionError) $('error').textContent = '';
+    if (state.error) pageError(state.error);
+    else if (connectionError && $('error').textContent === connectionError) pageError('');
     connectionError = state.error;
     if (next.unchanged) {
       if (view === 'sessions' && selectedSession) {
@@ -912,7 +935,7 @@ async function readStatus(discardAt?: number, knownRevision = ''): Promise<boole
     return true;
   } catch (error) {
     connectionError = error instanceof Error ? error.message : String(error);
-    $('error').textContent = connectionError;
+    pageError(connectionError);
     return false;
   }
 }
@@ -953,14 +976,6 @@ async function catalog(): Promise<void> {
 }
 
 function bindNavigation(): void {
-  let hideFeedback: number | undefined;
-  const feedback = $('feedback');
-  new MutationObserver(() => {
-    window.clearTimeout(hideFeedback);
-    if (feedback.textContent && feedback.dataset.feedback === 'success' && !exited) {
-      hideFeedback = window.setTimeout(() => showFeedback(feedback, ''), 3500);
-    }
-  }).observe(feedback, { childList: true, attributes: true, attributeFilter: ['data-feedback'] });
   const modules: Record<string, Icon> = { connection: 'connection', access: 'access', models: 'models',
     prompts: 'chat', media: 'image', live: 'live', runtime: 'sliders' };
   document.querySelectorAll<HTMLElement>('[data-tab]').forEach(button => {
@@ -1003,6 +1018,7 @@ function bindNavigation(): void {
 
 function bindEvents(): void {
   bindNavigation();
+  bindChatMenuDismissal();
   const host = app;
   bindLiveUi(api, () => state, host && (async ({ blob, base64, name }) => {
     // The desktop host saves a structured-cloned Blob; the embedded resource is the MCP format.
@@ -1094,7 +1110,7 @@ function bindEvents(): void {
         } catch (error) { entry.status = '发送失败，可重试'; throw new Error(`${entry.file.name}：${error instanceof Error ? error.message : error}`); }
       }
       directFileDrafts.delete(draftKey); directDialog.close();
-      showFeedback($('feedback'), `已通过 QQ Bot 发送至 ${sessionTitle(session)}${files.length ? `，共 ${files.length} 个文件` : ''}`, 'success'); await refresh();
+      pageFeedback(`已通过 QQ Bot 发送至 ${sessionTitle(session)}${files.length ? `，共 ${files.length} 个文件` : ''}`); await refresh();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       $('directMessageProgress').textContent = sent ? `已有 ${sent} 项发送成功，重试时仅发送未成功的内容。` : '';
@@ -1226,11 +1242,12 @@ function bindEvents(): void {
       showFeedback($('accountStatus'), '请打开登录链接完成授权，再刷新状态。', 'info');
     }
   };
-  $('shutdown').onclick = async () => { const result = await action('shutdown'); if (result) { $('connectionStatus').textContent = '后台已退出'; $('feedback').textContent = '可从插件入口重新启动。'; } };
+  $('shutdown').onclick = async () => { const result = await action('shutdown'); if (result) { $('connectionStatus').textContent = '后台已退出'; pageFeedback('可从插件入口重新启动。', 'info'); } };
   $('addPreset').onclick = () => {
     const input = $<HTMLInputElement>('newPresetId'); const id = input.value.trim();
-    if (!/^[a-zA-Z0-9_-]+$/.test(id)) { $('error').textContent = '预设 ID 使用字母、数字、下划线或短横线。'; return; }
-    if (draft.presets[id]) { $('error').textContent = '此预设 ID 已存在。'; return; }
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) { pageError('预设 ID 使用字母、数字、下划线或短横线。', true); return; }
+    if (draft.presets[id]) { pageError('此预设 ID 已存在。', true); return; }
+    pageError(connectionError || '');
     draft.presets[id] = { name: id, model: '', modelProvider: '', effort: '', cwd: '', prompt: '', skills: [], config: {} };
     input.value = ''; renderPresets(); markDirty();
   };
@@ -1262,4 +1279,4 @@ async function main(): Promise<void> {
   document.addEventListener('visibilitychange', poll);
   setInterval(poll, 3000);
 }
-void main().catch((error) => { $('error').textContent = error.message; });
+void main().catch((error) => { pageError(error.message); });

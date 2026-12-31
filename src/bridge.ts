@@ -7,7 +7,7 @@ import { PendingReplies, QQDeliveryError } from './pending-replies.ts';
 export { QQDeliveryError } from './pending-replies.ts';
 import { qqCommands, scheduleCommands } from './qq-commands.ts';
 import { Automations } from './automations.ts';
-import { reminderShortcut, scheduleHelp } from './schedule.ts';
+import { localTime, reminderShortcut, scheduleHelp } from './schedule.ts';
 import { discuss, discussionText } from './group-discussion.ts';
 import { dynamicTools } from './qq-tools.ts';
 import { formatTurnDuration, turnDurationMs } from './turn-timing.ts';
@@ -70,6 +70,9 @@ interface ActiveTurn {
   fileDelivery?: Promise<void>;
   replySpeech?: 'pending' | 'handled';
   timer: NodeJS.Timeout;
+  lastToolSuccess?: number;
+  graceTimer?: NodeJS.Timeout;
+  graceUsed?: boolean;
   cancelled?: boolean;
   interruptSent?: boolean;
   abort: AbortController;
@@ -78,7 +81,7 @@ interface ActiveTurn {
   deferredText?: Array<{ deliver: () => Promise<void>; answer: boolean }>;
   hasNonImageFile?: boolean;
 }
-interface ContextOperation {
+export interface ContextOperation {
   kind: 'reset' | 'compact'; status: 'running' | 'completed' | 'cancelled' | 'failed';
   message: string; startedAt: number; finishedAt?: number;
   automatic?: boolean;
@@ -124,7 +127,7 @@ interface Peer extends Pick<SessionSettings, 'sandbox' | 'approvalPolicy' | 'app
   contextUsage?: ContextUsage;
 }
 
-const hotSettings = new Set(['live', 'imageGeneration', 'access', 'messageHandling', 'mergeQueuedText', 'taskFeedback', 'sendInterimReplies']);
+const hotSettings = new Set(['live', 'imageGeneration', 'access', 'messageHandling', 'mergeQueuedText', 'taskFeedback', 'sendInterimReplies', 'longTaskGrace']);
 
 export class QQBridge {
   private readonly pendingReplies: PendingReplies;
@@ -178,6 +181,11 @@ export class QQBridge {
           (commandMode === 'open' || commandMode === 'allowlist' && commandAllow.includes(creator));
       },
       canReview: () => config.requireMention,
+      reviewPause: target => {
+        const peer = lookup(target);
+        const provider = peer?.modelProvider || config.presets[peer?.preset || config.preset]?.modelProvider || config.modelProvider;
+        if (!provider || provider === 'openai') return client.network?.discussionPause();
+      },
       idle: target => {
         const peer = lookup(target);
         return !!peer && !peer.active && !peer.queued && !peer.waiting && peer.contextOperation?.status !== 'running' &&
@@ -316,6 +324,7 @@ export class QQBridge {
       if (!peer.active?.cancelled && !peer.active?.ending) {
         if (peer.contextOperation?.status === 'running') task.phase = peer.contextOperation.message;
         else if (peer.routePhase) task.phase = peer.routePhase;
+        if (peer.active?.graceTimer) task.phase += ' · 已延时';
       }
       return task;
     }
@@ -641,6 +650,12 @@ export class QQBridge {
       if (error instanceof CodexRpcError && (error.response.code === -32601 ||
         /^(?:no active turn to steer|expected active turn id |cannot steer a )/i.test(error.response.message))) return { handled: false, prepared };
       throw error;
+    }
+    // Only acknowledged guidance restarts the full deadline, including during grace.
+    if (peer.active === active && !active.ending && !active.cancelled && !this.closing && generation === peer.generation) {
+      clearTimeout(active.graceTimer);
+      active.graceTimer = undefined;
+      active.timer.refresh();
     }
     if (message.target.scope === 'group') this.groupContext.release(message.target, [message]);
     submit?.();
@@ -1199,12 +1214,23 @@ export class QQBridge {
     let fail!: (error: Error) => void;
     const completed = new Promise<void>((resolve, reject) => { done = resolve; fail = reject; });
     // Register before turn/start: short turns can emit completion before the RPC response.
+    const expire = () => {
+      fail(new Error('任务处理超时，已请求中止。'));
+      void this.interrupt(peer, '任务超时').catch((error) => this.logger.warn(String(error)));
+    };
+    const timeout = this.config.processingTimeoutMs;
     const active: ActiveTurn = { senderId: message.senderId, target: message.target, inputText, imageGeneration, done, fail,
       chain: Promise.resolve(), messages: new Map(), activity: new TurnActivity(() => this.markImageReply(active)), sentFiles: new Set(), abort: new AbortController(),
       timer: setTimeout(() => {
-        fail(new Error('任务处理超时，已请求中止。'));
-        void this.interrupt(peer, '任务超时').catch((error) => this.logger.warn(String(error)));
-      }, this.config.processingTimeoutMs),
+        // peer.queued includes the current job. Neither retries nor token deltas count as progress.
+        const grace = Math.min(600000, Math.floor(timeout / 3));
+        if (!this.config.longTaskGrace || active.graceUsed || active.ending || active.cancelled || this.closing ||
+            peer.queued !== 1 || !active.lastToolSuccess || Date.now() - active.lastToolSuccess > grace / 2 ||
+            this.broker.list().some(p => p.threadId === peer.threadId)) return expire();
+        active.graceUsed = true;
+        active.graceTimer = setTimeout(expire, grace);
+        this.logger.info('QQ 长任务近期有工具执行成功，延时 ' + grace + ' ms，仅延时一次。');
+      }, timeout),
     };
     active.desktop = !!writer && writer !== 'temporary';
     peer.active = active;
@@ -1259,6 +1285,7 @@ export class QQBridge {
       active.ending = true;
       peer.tasks.finishing();
       clearTimeout(active.timer);
+      clearTimeout(active.graceTimer);
       const operation = peer.contextOperation;
       if (operation?.automatic && operation.status === 'running' && operation.turnId === active.id) {
         operation.status = active.cancelled ? 'cancelled' : 'failed'; operation.finishedAt = Date.now();
@@ -1331,6 +1358,11 @@ export class QQBridge {
     if (eventTurnId && active.id && eventTurnId !== active.id) return;
     if (message.method === 'turn/completed' && !active.id) return;
     active.activity.update(message, active.cancelled);
+    if (message.method === 'item/completed' && params.item) {
+      const step = active.activity.activities.get(params.item.id);
+      if (step?.status === 'completed' && ['command', 'files', 'tool', 'image'].includes(step.kind))
+        active.lastToolSuccess = Date.now();
+    }
     if (message.method === 'turn/started') {
       active.id = params.turn.id;
       if (!active.desktop && !active.temporaryId && active.imageGeneration) peer.tasks.turnStarted(params.turn.id);
@@ -1346,7 +1378,8 @@ export class QQBridge {
       if (!item) { item = { text: '', delivered: false }; active.messages.set(params.itemId, item); }
       if (item.delivered) return;
       item.text += params.delta;
-      if (!active.imageGeneration?.imageOnly && item.phase !== 'commentary' && this.config.streaming && active.target.scope === 'c2c') {
+      if (!active.imageGeneration?.imageOnly && item.phase !== 'commentary' && this.config.streaming &&
+          active.target.scope === 'c2c' && active.target.msgId) {
         // Wait for a distinct answer before opening a stream that could repeat an interim reply.
         if (!item.writer && active.lastInterimReply?.startsWith(item.text)) return;
         const delta = item.writer ? params.delta : item.text;
@@ -1739,6 +1772,8 @@ export class QQBridge {
           operation.message = completed ? '历史压缩已完成，对话记录已保留，可以继续聊天。' : '历史压缩已中止，可以继续聊天或重新压缩。';
         }
         if (operation.status === 'running') operation.status = 'completed';
+        // The result is already visible to the UI while QQ delivery is pending.
+        operation.finishedAt = Date.now();
         await report(kind === 'compact' && peer.threadId
           ? operation.status === 'cancelled' ? '会话压缩已中止。' : '会话压缩完成。' : operation.message);
       } catch (error) {
@@ -1746,7 +1781,7 @@ export class QQBridge {
         operation.message = `${kind === 'reset' ? '重置上下文' : '压缩历史'}失败：${error instanceof Error ? error.message : error}`;
         peer.lastError = operation.message;
         throw error;
-      } finally { operation.finishedAt = Date.now(); peer.queued--; peer.lastActive = Date.now(); }
+      } finally { operation.finishedAt ??= Date.now(); peer.queued--; peer.lastActive = Date.now(); }
     })();
     // A failed maintenance request must not reject the queue used by subsequent messages.
     peer.queue = work.catch(() => {});
@@ -1813,8 +1848,8 @@ export class QQBridge {
       await retry;
       return true;
     }
-    const pending = command === '/bot-status' && owner && this.pendingReplies.read(owner)
-      ? '\n有未送达的文字，发送 /bot-retry 补发。' : '';
+    const unsent = command === '/bot-status' && owner && this.pendingReplies.read(owner);
+    const pending = unsent ? '\n有未送达的文字（' + localTime(unsent.createdAt) + '），发送 /bot-retry 补发。' : '';
     if (!local && this.restricted(peer)) {
       if (command === '/bot-status') {
         await this.send(message.target, '当前任务：' + (await this.describeSessionTask(peer)) + pending);

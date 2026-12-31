@@ -1,17 +1,23 @@
 import type { Logger } from './types.ts';
 
-export const connectFailureCodes = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'ENETUNREACH', 'EHOSTUNREACH']);
+export const connectFailureCodes = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'LOCAL_PROXY_REFUSED', 'UND_ERR_CONNECT_TIMEOUT', 'ENETUNREACH', 'EHOSTUNREACH']);
 
 export function failedBeforeConnect(codes: string[]): boolean {
   return codes.length > 0 && codes.every(code => connectFailureCodes.has(code));
 }
 
-export function transportCodes(error: unknown): string[] {
+export function transportCodes(error: unknown, proxy?: string): string[] {
   const cause = error instanceof Error && !('code' in error) ? error.cause ?? error : error;
   const failures: unknown[] = cause instanceof AggregateError && cause.errors.length ? [...cause.errors] : [cause];
   if (cause instanceof AggregateError && 'code' in cause) failures.push(cause);
   return failures.map(failure => {
-    const code = (failure as NodeJS.ErrnoException | null)?.code;
+    const socket = failure as { code?: string; address?: string; port?: number } | null;
+    const code = socket?.code;
+    if (socket && code === 'ECONNREFUSED' && proxy && (socket.address === '127.0.0.1' || socket.address === '::1')) {
+      const url = URL.parse(proxy);
+      if (url && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) &&
+          socket.port === Number(url.port || (url.protocol === 'https:' ? 443 : 80))) return 'LOCAL_PROXY_REFUSED';
+    }
     return typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : '';
   });
 }
@@ -22,6 +28,7 @@ const routes: Record<string, string> = {
 };
 
 function diagnosis(code: string): string {
+  if (code === 'LOCAL_PROXY_REFUSED') return '连接被本机代理拒绝，请检查代理是否启动及 HTTP 端口是否与插件配置一致';
   if (code === 'ECONNREFUSED') return '连接被拒绝，请检查代理端口或上游服务';
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return '域名解析失败，请检查 DNS 和网络';
   if (code.includes('TIMEOUT') || code === 'ETIMEDOUT') return '连接或读取超时，请检查网络和代理';
@@ -36,6 +43,8 @@ function diagnosis(code: string): string {
 // The private relay's URL contains a per-process identifier. Never send it to QQ,
 // including when displaying failures recorded by older versions of the relay.
 export function modelFailureMessage(message: string): string {
+  if (/you['’]ve hit your usage limit|usage_limit_reached/i.test(message))
+    return 'Codex 可用额度已用完，请在 Codex 中查看额度恢复时间。';
   const match = /\bModel connection failed(?: \(([A-Z0-9_]+)\))?/i.exec(message);
   if (match) {
     const code = match[1];
@@ -47,6 +56,7 @@ export function modelFailureMessage(message: string): string {
 
 interface Incident {
   label: string; code: string; detail: string; failedAt: number; count: number; recoveredAt?: number;
+  retryAt?: number;
 }
 
 // Store only the fixed route label and error code. Never retain query strings, request headers or bodies.
@@ -58,10 +68,24 @@ export class ModelNetworkHealth {
     if (this.incidents.size) return [...this.incidents.values()].map(item => ({ ...item }));
   }
 
-  failure(path: string, code: string, logger: Logger) {
+  // Rate limits pause only discretionary reviews. A user request can still
+  // succeed and release the pause before the next scheduled check.
+  discussionPause(): string | undefined {
+    const item = this.incidents.get('/responses');
+    if (!item?.retryAt || item.recoveredAt) return;
+    const minutes = Math.ceil((item.retryAt - Date.now()) / 60000);
+    if (minutes > 0) return '模型请求受限（HTTP 429），暂停主动判断约 ' + minutes + ' 分钟';
+  }
+
+  failure(path: string, code: string, logger: Logger, retryAfter?: string) {
     const previous = this.incidents.get(path);
     const count = previous && !previous.recoveredAt ? previous.count + 1 : 1;
-    const item = { label: routes[path] || '模型服务', code, detail: diagnosis(code), failedAt: Date.now(), count };
+    const item: Incident = { label: routes[path] || '模型服务', code, detail: diagnosis(code), failedAt: Date.now(), count };
+    if (path === '/responses' && code === 'HTTP 429') {
+      const value = retryAfter?.trim() || '';
+      const wait = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - item.failedAt;
+      item.retryAt = item.failedAt + (wait > 0 ? Math.min(wait, 86400000) : 30 * 60000);
+    }
     this.incidents.set(path, item);
     logger.warn(item.label + '失败（' + code + '，连续 ' + count + ' 次）：' + item.detail);
   }

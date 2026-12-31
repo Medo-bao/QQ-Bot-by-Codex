@@ -53,6 +53,7 @@ export const configSchema = z.object({
   textChunkLimit: z.number().int().min(100).max(4500).default(4500),
   sessionIdleTimeout: z.union([z.literal(0), z.number().int().min(1000)]).default(1800000),
   processingTimeoutMs: z.number().int().min(1000).default(1800000),
+  longTaskGrace: z.boolean().default(true),
   askTimeoutMs: z.number().int().min(1000).default(300000),
   maxQueue: z.number().int().min(1).max(100).default(20),
   historyLimit: z.number().int().min(0).max(100).default(10),

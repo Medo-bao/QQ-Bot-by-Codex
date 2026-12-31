@@ -1,5 +1,6 @@
 import type { AutomationView } from '../automations.ts';
 import { icon } from './icons.ts';
+import { cancelDismiss, dismissAfter } from './feedback.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const input = (id: string) => $<HTMLInputElement>(id);
@@ -23,6 +24,7 @@ export function bindAutomations(api: (action: string, args: object) => Promise<A
   let refreshTimer: number | undefined;
 
   function note(message = '', error = false) {
+    cancelDismiss(feedback);
     feedback.textContent = message;
     feedback.hidden = !message;
     feedback.className = error ? 'form-error' : 'notice';
@@ -144,6 +146,7 @@ export function bindAutomations(api: (action: string, args: object) => Promise<A
         input('scheduleTime').value = dateTime(Date.now() + 10 * 60000);
       }
       note(success);
+      if (success) dismissAfter(feedback, 3500, () => note());
     } catch (error) {
       if (request === epoch) note(error instanceof Error ? error.message : '请稍后再试。', true);
     } finally {

@@ -28,6 +28,7 @@ interface Hooks {
   idle(target: ReplyTarget): boolean;
   canSchedule(target: ReplyTarget, creator?: string): boolean;
   canReview(): boolean;
+  reviewPause(target: ReplyTarget): string | undefined;
   review(target: ReplyTarget, topics: string, signal: AbortSignal, contextId?: string): Promise<string | null>;
   send(target: ReplyTarget, text: string): Promise<void>;
 }
@@ -259,6 +260,10 @@ export class Automations {
     if (!this.hooks.canReview()) return '需开启群聊仅回复 @机器人的消息';
     if (!this.hooks.allowed(c, sender)) return '当前访问范围不允许参与';
     if (!this.hooks.idle(c)) return '正在处理会话请求';
+    if (!sending) {
+      const pause = this.hooks.reviewPause(c);
+      if (pause) return pause;
+    }
     return discussionPause(c.discussion, c.meter, Date.now(), sending);
   }
 
@@ -310,8 +315,9 @@ export class Automations {
     catch {
       if (!signal.aborted) {
         m.checked = started;
-        this.record(c, '判断失败，请检查模型连接');
-        this.logger.warn('AI 群聊参与判断失败。');
+        const note = '判断失败，' + (this.hooks.reviewPause(c) || '请检查模型连接');
+        this.record(c, note);
+        this.logger.warn('AI 群聊参与' + note + '。');
       }
       return;
     }

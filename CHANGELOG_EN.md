@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.4 - 2026-12-31
+
+- Clear automatic compaction, manual compaction and context reset notices after completion. Expired notices stay hidden when reopening a chat or its settings.
+- Dismiss the context popover after inactivity, on an outside click or with Esc. Clear confirmations for queue changes, scheduled messages and task dispatch.
+- Reduce repeated uploads of historical media in image-heavy chats that exceed the previous size limit. Preserve current attachments and tool results and log local processing time separately from the wait for model response headers.
+- Allow one extension of up to 10 minutes for long tasks with recent tool success and an empty waiting list. Restart the timeout when Codex accepts guidance from the same user.
+- Distinguish local proxy refusal from exhausted model quota. Pause proactive group reviews after HTTP 429 while continuing to accept user requests.
+- Show the timestamp of an undelivered reply in `/bot-status`. Use `/bot-retry` to try sending it again.
+
 ## 0.1.3 - 2026-12-21
 
 - Keep early follow-ups with the requester's original turn and separate steering capacity from other members' queued work. Show both counts in the progress bar and QQ status.
